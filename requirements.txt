@@ -1,0 +1,21 @@
+# TODO: update at end
+
+numpy
+matplotlib==3.7.5
+scikit-image
+pyyaml
+tqdm
+scipy
+networkx
+numba
+shapely
+pymunk==6.5.1
+torch
+torchvision
+gymnasium
+stable-baselines3
+tensorboard
+pygame
+opencv-python
+pynput
+git+https://github.com/rdesc/pydubins.git
