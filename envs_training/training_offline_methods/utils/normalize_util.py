@@ -1,6 +1,6 @@
 import numpy as np
 from trajectory_planner.planner_components.normalizer import SingleFieldLinearNormalizer
-from trajectory_planner.utils.pytorch_util import dict_apply, dict_apply_reduce, dict_apply_split
+from envs_training.training_offline_methods.utils.pytorch_util import dict_apply, dict_apply_reduce, dict_apply_split
 
 
 def get_range_normalizer_from_stat(stat, output_max=1, output_min=-1, range_eps=1e-7):

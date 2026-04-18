@@ -1,0 +1,179 @@
+###############################################
+# Training env config for offline methods     #
+# (diffusion planner, CompDiffuser, etc.)     #
+#                                             #
+# Dimensions match real-world testbed:        #
+#   Robot: TurtleBot3 Burger + pusher bumper  #
+#   Boxes: 8cm cubes                          #
+###############################################
+
+arena:
+  width: 2.77   # m
+  height: 1.55  # m
+  wall_thickness: 0.05   # m
+
+# Robot config — TurtleBot3 Burger + 8in (0.203m) wide pusher bar
+# Body: 138mm long x 106mm wide (elongated octagon, chamfer=31mm)
+# Wheels: 66mm dia, 36mm wide, centered 105mm behind bumper, 178mm total width
+# Max vel: 0.22 m/s translational, 2.84 rad/s rotational
+robot:
+  vertices:                     # elongated octagon: 138mm x 106mm
+    - [ 0.069,  0.022]
+    - [ 0.038,  0.053]
+    - [-0.038,  0.053]
+    - [-0.069,  0.022]
+    - [-0.069, -0.022]
+    - [-0.038, -0.053]
+    - [ 0.038, -0.053]
+    - [ 0.069, -0.022]
+  wheel_vertices:               # 2 drive wheels, 66mm dia x 36mm wide, centered at x=-0.036
+    - [[-0.069, 0.053], [-0.069, 0.089], [-0.003, 0.089], [-0.003, 0.053]]
+    - [[-0.069, -0.089], [-0.069, -0.053], [-0.003, -0.053], [-0.003, -0.089]]
+  front_bumper_vertices:        # 8in thin rectangular pusher bar (10mm deep)
+    - [ 0.079, -0.102]
+    - [ 0.079,  0.102]
+    - [ 0.069,  0.102]
+    - [ 0.069, -0.102]
+  length: 0.138
+  width: 0.178
+  bumper_width: 0.203
+
+# Pushable box config — 8cm cubes
+box:
+  length: 0.08
+  width: 0.08
+  density: 0.001
+  color: [204, 153, 102, 255]
+
+# Goal slot config
+goal:
+  tolerance: 0.02  # ! meters -> modify this at test time
+  min_count: 6
+  max_count: 10
+
+# Central static obstacle (25% of episodes)
+static_obstacle:
+  probability: 0.25
+  dims: [0.20, 0.20]     # width x height in meters
+
+# Pymunk physics
+sim:
+  physics_dt: 0.002
+  obs_dt: 0.5         # sim seconds between recorded observations
+  gravity: [0, 0]
+  damping: 0
+  iterations: 10
+
+render_fps: 30
+render_scale: 250         # pixels per meter for pygame window
+
+# Occupancy map config
+occ:
+  local_image_width: 1.5  # meter -> for creating ego centric rbg images around the robot 
+  local_map_width: 1.0    # meters — cropped window around robot
+  local_map_pixel_width: 128  # pixels — gives 128 pixels/meter
+  # derived: pixels_per_meter = 128, cell_size = 0.0078m (~0.8cm)
+  # at this resolution: box = ~10px, robot body = ~18px, bumper = ~39px
+  dilate_static: true     # dilate static obstacles by robot radius for c-space
+
+# Skill auto-labeling
+skills:
+  disengage_radius: 0.2  # meters — robot-to-box distance to switch PushBoxToGoal -> NavigateTo
+
+# Frames to keep recording after all boxes placed (captures reverse manoeuvre)
+buffer_frames_after_done: 40
+
+# Keyboard teleop speeds
+teleop:
+  linear_speed: 0.2     # m/s
+  angular_speed: 1.0     # rad/s
+
+# Data collection
+data:
+  save_dir: "data/training_episodes"
+
+
+
+
+
+
+
+# ###############################################
+# # Training env config for offline methods     #
+# # (diffusion planner, CompDiffuser, etc.)     #
+# #                                             #
+# # Matches real world setup 
+# ###############################################
+
+# arena:
+#   width: 16.0          # meters, inner playable area
+#   height: 16.0
+#   wall_thickness: 0.3  # meters
+
+# # Robot config — matches area_clearing agent
+# robot:
+#   vertices:
+#     - [0.6, -0.8]
+#     - [-0.7, -0.8]
+#     - [-0.7, 0.8]
+#     - [0.6, 0.8]
+#   wheel_vertices:
+#     - [[0.2, 0.8], [0.2, 0.9], [0.55, 0.9], [0.55, 0.8]]
+#     - [[0.2, -0.9], [0.2, -0.8], [0.55, -0.8], [0.55, -0.9]]
+#     - [[-0.2, 0.8], [-0.2, 0.9], [-0.55, 0.9], [-0.55, 0.8]]
+#     - [[-0.2, -0.8], [-0.2, -0.9], [-0.55, -0.9], [-0.55, -0.8]]
+#   front_bumper_vertices:
+#     - [0.7, -1.2]
+#     - [0.45, -0.9]
+#     - [0.45, 0.9]
+#     - [0.7, 1.2]
+#   length: 1.38          # used for metadata only (real dims come from vertices)
+#   width: 2.4
+
+# # Pushable box config — square, matches area_clearing obstacle_size=0.5 (1.0x1.0m)
+# box:
+#   length: 1.0           # meters (was 0.8)
+#   width: 1.0            # meters (was 0.5) — square boxes
+#   density: 0.001         # pymunk density (matches area_clearing obstacle_density)
+#   color: [204, 153, 102, 255]  # tan
+
+# # Goal slot config
+# goal:
+#   tolerance: 0.3        # meters — box centre must be within this of goal centre
+#   min_count: 5
+#   max_count: 7
+
+# # Central static obstacle (25% of episodes)
+# static_obstacle:
+#   probability: 0.25
+#   dims: [2.0, 2.0]     # width x height in meters
+
+# # Pymunk physics — matches area_clearing
+# sim:
+#   physics_dt: 0.002     # seconds per physics sub-step (dt / steps = 0.2 / 100)
+#   obs_dt: 0.8           # seconds between recorded observations
+#                         # ! IMP: obs_dt is the dataset sampling period, NOT the render loop rate.
+#                         #   The render loop runs at render_fps; observations are captured every
+#                         #   obs_dt / render_dt render frames.
+#   gravity: [0, 0]
+#   damping: 0            # no damping (matches area_clearing)
+#   iterations: 10
+
+# render_fps: 30          # display / input polling rate (Hz) — decoupled from obs_dt
+# render_scale: 30        # pixels per meter for pygame window (matches area_clearing)
+# occ_resolution: 50      # pixels per meter for occupancy grids (matches area_clearing m_to_pix_scale)
+
+# # Robot must be this far from the target box before PushBoxToGoal -> NavigateTo (meters)
+# disengage_radius: 2.2
+
+# # Frames to keep recording after all boxes placed (captures reverse manoeuvre)
+# buffer_frames_after_done: 40
+
+# # Keyboard teleop speeds
+# teleop:
+#   linear_speed: 1.0     # m/s
+#   angular_speed: 0.5   # rad/s
+
+# # Data collection
+# data:
+#   save_dir: "data/training_episodes"

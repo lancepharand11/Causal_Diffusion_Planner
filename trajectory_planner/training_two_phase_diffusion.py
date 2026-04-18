@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch.distributed as dist
 from diffusers import DDIMScheduler
-from trajectory_planner.two_phase_diffusion import TwoPhaseDiffusionPlanner, DiffusionTrainConfig
+from trajectory_planner.sequential_diffusion import TwoPhaseDiffusionPlanner, DiffusionTrainConfig
 from trajectory_planner.interleave_diffusion import (
     InterleaveDiffusionPlanner,
     DiffusionTrainConfig as InterleavedTrainConfig,

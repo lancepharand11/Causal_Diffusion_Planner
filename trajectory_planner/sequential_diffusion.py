@@ -1,4 +1,3 @@
-from baselines.base_policy import BasePolicy
 # from benchnpin.baselines.feature_extractors import ResNet18TemporalDiff
 # import benchnpin.environments
 import gymnasium as gym
@@ -17,7 +16,7 @@ from collections import deque
 from diffusers import DDIMScheduler
 from data.area_clearing_dataset import AreaClearingDataset
 from trajectory_planner.planner_components.normalizer import LinearNormalizer
-from trajectory_planner.utils.pytorch_util import dict_apply, optimizer_to
+from envs_training.training_offline_methods.utils.pytorch_util import dict_apply, optimizer_to
 from einops import rearrange
 from trajectory_planner.planner_components.ema_model import EMAModel
 from trajectory_planner.planner_components.lr_scheduler import get_scheduler
@@ -30,7 +29,7 @@ import spfa
 from torch.nn.parallel import DistributedDataParallel as DDP
 import torch.distributed as dist
 import matplotlib.pyplot as plt
-from trajectory_planner.utils.plotting_helpers import *
+from envs_training.training_offline_methods.utils.plotting_helpers import *
 
 # skills
 from skills.library.navigate_to import NavigateTo

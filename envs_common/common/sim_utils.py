@@ -66,12 +66,12 @@ def create_agent(space, vertices: List,
             rear_vs = make_half(rear_mask, bridge)
 
             # sensor-only shapes so they don't affect physics, only the rendering
-            front_shape = pymunk.Poly(body, front_vs, radius=0.02)
+            front_shape = pymunk.Poly(body, front_vs, radius=0.001)
             front_shape.sensor = True
             front_shape.label = label + "_front"
             front_shape.color = (255, 0, 0, 255)  # red
 
-            rear_shape = pymunk.Poly(body, rear_vs, radius=0.02)
+            rear_shape = pymunk.Poly(body, rear_vs, radius=0.001)
             rear_shape.sensor = True
             rear_shape.label = label + "_rear"
             rear_shape.color = (0, 0, 255, 255)  # blue
@@ -88,7 +88,7 @@ def create_agent(space, vertices: List,
 
     if wheel_vertices_list is not None:
         for wheel_vertices in wheel_vertices_list:
-            wheel = pymunk.Poly(body, [tuple(item) for item in wheel_vertices], radius=0.02)
+            wheel = pymunk.Poly(body, [tuple(item) for item in wheel_vertices], radius=0.001)
             wheel.mass = 1
             wheel.elasticity = 0.01
             wheel.label = 'wheel'
@@ -97,7 +97,7 @@ def create_agent(space, vertices: List,
             wheels.append(wheel)
 
     if front_bumper_vertices is not None:
-        front_bumper = pymunk.Poly(body, [tuple(item) for item in front_bumper_vertices], radius=0.02)
+        front_bumper = pymunk.Poly(body, [tuple(item) for item in front_bumper_vertices], radius=0.001)
         front_bumper.mass = 1
         front_bumper.elasticity = 0.01
         front_bumper.label = 'front_bumper'
@@ -127,7 +127,7 @@ def create_static(space, boundary, color=None):
     # vs = [(x - centre_of_g[0], y - centre_of_g[1]) for x, y in vertices]
 
     vs = [(x, y) for x, y in boundary['vertices']]
-    shape = pymunk.Poly(body, vs)#, radius=0.02)
+    shape = pymunk.Poly(body, vs)#, radius=0.001)
     shape.elasticity = 0.01
     shape.friction = 1.0
     shape.label = boundary['type']
@@ -162,7 +162,7 @@ def create_corners(space, corner, color=None):
         body.position = corner['position']
         body.angle = corner['heading']
 
-        shape = pymunk.Poly(body, vs, radius=0.02)
+        shape = pymunk.Poly(body, vs, radius=0.001)
         shape.elasticity = 0.01
         shape.friction = 1.0
         shape.label = 'corner'
@@ -180,7 +180,7 @@ def generate_sim_corners(space, corners: List[dict]):
             corner_shapes.append(shape)
     return corner_shapes
 
-def create_polygon(space, vertices, x, y, density, heading=0, label='poly', idx=None, radius=0.02, color=None):
+def create_polygon(space, vertices, x, y, density, heading=0, label='poly', idx=None, radius=0.001, color=None):
     body = pymunk.Body(body_type=pymunk.Body.DYNAMIC)
     body.position = (x, y)
     body.angle = heading
@@ -188,7 +188,7 @@ def create_polygon(space, vertices, x, y, density, heading=0, label='poly', idx=
     centre_of_g = dummy_shape.center_of_gravity
     vs = [(x - centre_of_g[0], y - centre_of_g[1]) for x, y in vertices]
 
-    shape = pymunk.Poly(body, vs, radius=0.02)
+    shape = pymunk.Poly(body, vs, radius=0.001)
     shape.density = density
     shape.elasticity = 0.01
     shape.friction = 1.0

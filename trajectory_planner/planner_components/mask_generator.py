@@ -1,7 +1,7 @@
 from typing import Sequence, Optional
 import torch
 from torch import nn
-from utils.module_attr_mixin import ModuleAttrMixin
+from envs_training.training_offline_methods.utils.module_attr_mixin import ModuleAttrMixin
 
 # from: https://github.com/real-stanford/diffusion_policy/blob/main/diffusion_policy/model/diffusion/mask_generator.py
 

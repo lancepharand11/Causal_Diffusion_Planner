@@ -1,7 +1,7 @@
 from typing import Optional
 import numpy as np
 import numba
-from trajectory_planner.utils.replay_buffer import ReplayBuffer
+from envs_training.training_offline_methods.utils.replay_buffer import ReplayBuffer
 
 from numba import njit
 from numba.typed import List

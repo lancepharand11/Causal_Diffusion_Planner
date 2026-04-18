@@ -5,8 +5,8 @@ import zarr
 import numpy as np
 import torch
 import torch.nn as nn
-from trajectory_planner.utils.pytorch_util import dict_apply
-from trajectory_planner.utils.dict_of_tensor_mixin import DictOfTensorMixin
+from envs_training.training_offline_methods.utils.pytorch_util import dict_apply
+from envs_training.training_offline_methods.utils.dict_of_tensor_mixin import DictOfTensorMixin
 
 # from: https://github.com/real-stanford/diffusion_policy/blob/main/diffusion_policy/model/common/normalizer.py
 

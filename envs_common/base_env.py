@@ -3,7 +3,7 @@ import pymunk
 import skills.types
 
 
-class GeneralistBaseEnv(ABC):
+class BaseEnv(ABC):
     """
     defines the universal observation representation to be used across envs (occupancy maps, RGB, attribute dict)
     """

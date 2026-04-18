@@ -462,7 +462,7 @@ class ContextEncoder(nn.Module):
 
 class DiTBlock(nn.Module):
     """
-    DiT block for trajectory denoising.
+    Modified DiT block for trajectory denoising.
     adaLN modulated path matches DiT policy paper
     Cross-attention w/ the scene info 
     self attn across time and then space -> follows: https://arxiv.org/pdf/2102.05095

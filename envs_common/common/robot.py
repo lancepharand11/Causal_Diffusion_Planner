@@ -19,8 +19,8 @@ class Robot:
             [[np.sign(a) * (abs(a) + padding), np.sign(b) * (abs(b) + padding)] for a, b in vertices]
         ) * scale
         dist = lambda a, b: np.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2)
-        self.max_robot_length = np.ceil(max(dist(a, b) for a in self.vertices for b in self.vertices)).astype(int)
-        assert self.max_robot_length != 0, 'robot length cannot be 0'
+        self.max_robot_length = max(dist(a, b) for a in self.vertices for b in self.vertices)
+        assert self.max_robot_length > 0, 'robot length cannot be 0'
         self.mass = mass
         self.width = self.vertices[:, 1].max() - self.vertices[:, 1].min()
         self.right_half, self.left_half = self.split_vertices()  # mainly used in the swath generation step
@@ -87,7 +87,7 @@ class Robot:
         body.position = (x, y)
         body.velocity = Vec2d(*velocity)
         body.angle = theta  # Rotation of the body in radians
-        shape = Poly(body, [tuple(item) for item in vertices], radius=0.02)
+        shape = Poly(body, [tuple(item) for item in vertices], radius=0.001)
         shape.mass = 1
         shape.elasticity = 0.01
         # shape.mass = 100
@@ -100,7 +100,7 @@ class Robot:
 
         wheels = []
         for wheel_vertices in wheel_vertices_list:
-            wheel = Poly(body, [tuple(item) for item in wheel_vertices], radius=0.02)
+            wheel = Poly(body, [tuple(item) for item in wheel_vertices], radius=0.001)
             wheel.mass = 1
             wheel.elasticity = 0.01
             if color is not None:
@@ -108,7 +108,7 @@ class Robot:
             wheels.append(wheel)
 
         if front_bumper_vertices is not None:
-            front_bumper = Poly(body, [tuple(item) for item in front_bumper_vertices], radius=0.02)
+            front_bumper = Poly(body, [tuple(item) for item in front_bumper_vertices], radius=0.001)
             front_bumper.mass = 1
             front_bumper.elasticity = 0.01
             if color is not None:
