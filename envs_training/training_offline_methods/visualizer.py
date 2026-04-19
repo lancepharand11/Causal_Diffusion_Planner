@@ -23,7 +23,7 @@ def print_dataset_stats(root):
     numeric_datasets = [
         "all_poses", "box_placed", "target_box_idx",
         "goal_box_position", "goal_robot_position",
-        "static_map", "movable_map", "rgb",
+        "static_map", "movable_map", "rgb", "rgb_unrotated",
     ]
     print("=" * 60)
     print("Dataset statistics")
@@ -138,22 +138,31 @@ def main():
     fig1.suptitle(f"Occupancy maps  ({zarr_path})", fontsize=12)
     fig1.tight_layout()
 
-    # RGB images
-    fig2, axes2 = plt.subplots(1, len(indices), figsize=(4 * len(indices), 4))
-    if len(indices) == 1:
-        axes2 = [axes2]
+    # RGB images (rotated + unrotated)
+    has_unrotated = "rgb_unrotated" in data
+    n_rgb_rows = 2 if has_unrotated else 1
+    fig2, axes2 = plt.subplots(n_rgb_rows, len(indices), figsize=(4 * len(indices), 4 * n_rgb_rows))
+    if len(indices) == 1 and n_rgb_rows == 1:
+        axes2 = np.array([[axes2]])
+    elif len(indices) == 1:
+        axes2 = axes2[:, np.newaxis]
+    elif n_rgb_rows == 1:
+        axes2 = axes2[np.newaxis, :]
 
     for col, idx in enumerate(indices):
-        rgb = data["rgb"][idx]
-
         parts = [f"t={idx}"]
         if skills is not None:
             parts.append(skills[idx])
         subtitle = "  ".join(parts)
 
-        axes2[col].imshow(rgb)
-        axes2[col].set_title(f"rgb\n{subtitle}", fontsize=8)
-        axes2[col].axis("off")
+        axes2[0, col].imshow(data["rgb"][idx])
+        axes2[0, col].set_title(f"rgb (rotated)\n{subtitle}", fontsize=8)
+        axes2[0, col].axis("off")
+
+        if has_unrotated:
+            axes2[1, col].imshow(data["rgb_unrotated"][idx])
+            axes2[1, col].set_title(f"rgb (unrotated)\n{subtitle}", fontsize=8)
+            axes2[1, col].axis("off")
 
     fig2.suptitle(f"RGB  ({zarr_path})", fontsize=12)
     fig2.tight_layout()

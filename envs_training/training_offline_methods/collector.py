@@ -20,12 +20,13 @@ zarr structure:
         goal_robot_position: (N, 2) float32 — goal position for robot
         static_map         : (N, occ_px, occ_px) uint8 — robot-centric: walls + placed boxes (dialated by some amount)
         movable_map        : (N, occ_px, occ_px) uint8 — robot-centric: unplaced boxes + robot
-        rgb                : (N, crop_px, crop_px, 3) uint8 — robot-centric crop, same rotation as occ maps (no goal overlay, no HUD)
+        rgb                : (N, crop_px, crop_px, 3) uint8 — robot-centric crop, rotated to robot heading (same as occ maps)
+        rgb_unrotated      : (N, crop_px, crop_px, 3) uint8 — robot-centric crop, axis-aligned (no rotation)
     meta/
         episode_ends   : (E,) int64 — exclusive end index per saved episode
         env_metadata   : (E,) VLenUTF8 — JSON string per episode
 
-! IMP: RGB is captured WITHOUT goal highlights or HUD so Diffusion policy baseline won't see visual cues that are absent at test time.
+! IMP: RGB includes green goal slots (since present at test time) but NO target highlight (no red box), NO goal labels, and NO HUD
 """
 
 import json
@@ -184,16 +185,18 @@ class TeleopCollector:
         robot_grid = self._rasterize_local(robot_shapes)
         return np.maximum(robot_grid, box_grid)
 
-    def _build_local_rgb(self):
+    def _render_clean_global(self):
+        """Render a clean frame with green goal slots but no target highlight, goal labels, or HUD."""
+        self.env.render(highlight_goal=False, show_goals=True, show_goal_labels=False,
+                        show_hud=False, update_display=False)
+        return self.env.get_rgb_array()  # (H_g, W_g, 3) uint8
+
+    def _build_local_rgb(self, rgb_global):
         """
         Robot-centric RGB crop with same rotation as occupancy maps (robot facing up).
-        Renders a clean frame (no goal overlay, no HUD), then extracts a rotated crop
-        centered on the robot at the global render resolution.
+        Extracts a rotated crop centered on the robot at the global render resolution.
         """
         from scipy.ndimage import map_coordinates
-
-        self.env.render(highlight_goal=False, show_goals=False, show_hud=False, update_display=False)
-        rgb_global = self.env.get_rgb_array()  # (H_g, W_g, 3) uint8
 
         rx, ry = self.env._robot.position
         ra = self.env._robot.angle
@@ -231,6 +234,33 @@ class TeleopCollector:
             ).astype(np.uint8)
 
         return rgb_local
+
+    def _build_local_rgb_unrotated(self, rgb_global):
+        """
+        Axis-aligned RGB crop centered on robot, no rotation.
+        Same spatial extent as the rotated version.
+        """
+        rx, ry = self.env._robot.position
+        ppm = self.env.render_scale
+        pygame_w = self.env.renderer.pygame_w
+        pygame_h = self.env.renderer.pygame_h
+
+        # robot pixel in global render (centered renderer)
+        cx = int(round(rx * ppm + pygame_w / 2.0))
+        cy = int(round(pygame_h / 2.0 - ry * ppm))
+
+        crop_px = self.rgb_crop_size
+        half = crop_px // 2
+
+        # pad so crop never goes out of bounds (245 is renderer background)
+        padded = np.pad(rgb_global,
+                        ((half, half), (half, half), (0, 0)),
+                        mode='constant', constant_values=245)
+        cx += half
+        cy += half
+
+        return padded[cy - half:cy - half + crop_px,
+                      cx - half:cx - half + crop_px].copy()
 
     # data
     def _get_all_poses(self):
@@ -304,6 +334,7 @@ class TeleopCollector:
             "static_maps": [],
             "movable_maps": [],
             "rgb": [],
+            "rgb_unrotated": [],
         }
 
     def _record_step(self):
@@ -321,8 +352,10 @@ class TeleopCollector:
         self._ep_buf["static_maps"].append(self._build_static_map())
         self._ep_buf["movable_maps"].append(self._build_movable_map())
 
-        # robot-centric RGB crop (no goal overlays, no HUD) for diffusion policy baseline
-        self._ep_buf["rgb"].append(self._build_local_rgb())
+        # robot-centric RGB crops (no goal overlays, no HUD)
+        rgb_global = self._render_clean_global()
+        self._ep_buf["rgb"].append(self._build_local_rgb(rgb_global))
+        self._ep_buf["rgb_unrotated"].append(self._build_local_rgb_unrotated(rgb_global))
 
     def _build_env_metadata(self):
         """JSON-serializable metadata for the current episode."""
@@ -394,6 +427,9 @@ class TeleopCollector:
         data.create_dataset("rgb", data=np.stack(first_ep["rgb"]),
                             chunks=(4, rgb_h, rgb_w, 3), compressor=comp)
 
+        data.create_dataset("rgb_unrotated", data=np.stack(first_ep["rgb_unrotated"]),
+                            chunks=(4, rgb_h, rgb_w, 3), compressor=comp)
+
         self._write_cursor = len(first_ep["poses"])
 
     def _append_to_zarr(self, ep_data):
@@ -405,7 +441,7 @@ class TeleopCollector:
 
         # resize numeric datasets
         for name in ["all_poses", "box_placed", "static_map", "movable_map",
-                     "rgb", "target_box_idx",
+                     "rgb", "rgb_unrotated", "target_box_idx",
                      "goal_box_position", "goal_robot_position"]:
             shape = list(data[name].shape)
             shape[0] = new_len
@@ -426,6 +462,7 @@ class TeleopCollector:
         data["static_map"][s] = np.stack(ep_data["static_maps"])
         data["movable_map"][s] = np.stack(ep_data["movable_maps"])
         data["rgb"][s] = np.stack(ep_data["rgb"])
+        data["rgb_unrotated"][s] = np.stack(ep_data["rgb_unrotated"])
 
         self._write_cursor = new_len
 

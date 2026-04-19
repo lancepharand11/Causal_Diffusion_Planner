@@ -733,7 +733,8 @@ class BoxPushTrainingEnv(BaseEnv):
             self._angular_cmd = 0.0
 
     # rendering
-    def render(self, highlight_goal=True, show_goals=True, show_hud=True, update_display=True):
+    def render(self, highlight_goal=True, show_goals=True, show_goal_labels=True,
+               show_hud=True, update_display=True):
         """
         Render scene w/ optional goal overlays and HUD.
         args:
@@ -741,6 +742,7 @@ class BoxPushTrainingEnv(BaseEnv):
               ! IMP: set to False when collecting data for diffusion policy baseline
               since it won't have a lit up goal during test-time deployment.
             - show_goals: if False, skip all goal overlays (for clean RGB capture)
+            - show_goal_labels: if False, skip "G0", "G1" text labels on goals
             - show_hud: if False, skip HUD text (for clean RGB capture)
             - update_display: if False, draw to surface but don't flip the display.
               Used for clean RGB capture so the user doesn't see the clean frame flash.
@@ -749,7 +751,7 @@ class BoxPushTrainingEnv(BaseEnv):
 
         self.renderer.window.fill(self.renderer.background_color)
         if show_goals:
-            self._draw_goals(highlight_goal)
+            self._draw_goals(highlight_current=highlight_goal, show_labels=show_goal_labels)
 
         # draw pymunk shapes manually for correct layering (goals underneath, boxes on top)
         static_labels = {"wall", "obstacle", "corner"}
@@ -776,7 +778,7 @@ class BoxPushTrainingEnv(BaseEnv):
         if update_display:
             pygame.display.update()
 
-    def _draw_goals(self, highlight_current=True):
+    def _draw_goals(self, highlight_current=True, show_labels=True):
         import pygame
 
         # rendered size = box square + tolerance on each side
@@ -812,11 +814,11 @@ class BoxPushTrainingEnv(BaseEnv):
             self.renderer.window.blit(surf, (0, 0))
             pygame.draw.polygon(self.renderer.window, border, corners, 2)
 
-            # label
-            cx, cy = self.renderer.to_pygame((gx, gy))
-            font = pygame.font.SysFont(None, 18)
-            txt = font.render(f"G{i}", True, (0, 0, 0))
-            self.renderer.window.blit(txt, (cx - 8, cy - 7))
+            if show_labels:
+                cx, cy = self.renderer.to_pygame((gx, gy))
+                font = pygame.font.SysFont(None, 18)
+                txt = font.render(f"G{i}", True, (0, 0, 0))
+                self.renderer.window.blit(txt, (cx - 8, cy - 7))
 
     def _draw_hud(self):
         import pygame
