@@ -6,6 +6,23 @@ from einops import rearrange
 import numpy as np
 
 
+class PatchObsEncoder(nn.Module):
+    def __init__(self, in_channels, D, map_size=128, patch_size=8):
+        super().__init__()
+        self.patch_embed = nn.Conv2d(in_channels, D, kernel_size=patch_size, stride=patch_size)
+        n_patches = (map_size // patch_size) ** 2
+        self.pos_embed = nn.Parameter(torch.zeros(1, n_patches, D))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+    
+    def forward(self, x):
+        """
+        args:
+            - x: (B, C, H, W)
+        """
+        patches = self.patch_embed(x)
+        patches = rearrange(patches, "B D H W -> B (H W) D")
+        return patches + self.pos_embed
+
 class SpatialSoftmax(nn.Module):
     """
     Spatial Softmax Layer.

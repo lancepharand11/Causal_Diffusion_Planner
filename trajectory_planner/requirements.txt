@@ -4,7 +4,7 @@
 diffusers
 transformers
 einops
-gymnasium
+gymnasium==0.29.1
 numba
 numcodecs
 numpy
@@ -12,7 +12,7 @@ torch
 torchvision
 tqdm
 zarr
-stable_baselines3
+stable_baselines3==2.3.2
 tensorboard
 h5py
 psutil

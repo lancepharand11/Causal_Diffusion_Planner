@@ -14,16 +14,18 @@ from pathlib import Path
 from typing import Dict, Tuple
 from collections import deque
 from diffusers import DDIMScheduler
-from data.area_clearing_dataset import AreaClearingDataset
+from trajectory_planner.dataset import Dataset
 from trajectory_planner.planner_components.normalizer import LinearNormalizer
 from envs_training.training_offline_methods.utils.pytorch_util import dict_apply, optimizer_to
 from einops import rearrange
 from trajectory_planner.planner_components.ema_model import EMAModel
 from trajectory_planner.planner_components.lr_scheduler import get_scheduler
-from trajectory_planner.planner_components.trajectory_decoder import CausalTrajDecoder
-from baselines.common.metrics.task_driven_metric import TaskDrivenMetric
+from trajectory_planner.planner_components.trajectory_decoder import CausalTrajDecoder, log_cross_attention
+# from baselines.common.metrics.task_driven_metric import TaskDrivenMetric
 import torch.nn.functional as F
 import spfa
+from trajectory_planner.energy_functions import tweedie_x0, guidance_cost
+from trajectory_planner.eval_config import EvalConfig
 
 # from benchnpin.common.metrics.task_driven_metric import TaskDrivenMetric
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -42,27 +44,12 @@ R = lambda theta: np.asarray([
     [np.sin(theta), np.cos(theta)]
 ])
 
-@dataclass
-class EvalConfigTemporal:
-    input_shape : Tuple[int, int, int]   # (H, W, C) of occ map
-    k_items : int  # number of items to track (robot + k-1 objects)
-    zarr_path : Path = Path("data_all_npin/area_clearing/replay.zarr")
-    horizon : int = 6  # n_obs_steps + n_future_steps
-    n_obs_steps : int = 2
-    # obs_as_global_cond : bool = False
-    # occupancy_map_obs : bool = True
-    num_train_timesteps : int = 1000  # ! IMP: should match training
-    num_inference_steps : int = 100
-    scheduler_beta_schedule : str = "squaredcos_cap_v2"
-    ddim_eta : float = 0.0
-    seed : int = 42
 
 @dataclass
 class DiffusionTrainConfig:
     zarr_path : Path = Path("data_diffusion_sam/area_clearing/processed.zarr")
     n_obs_steps : int = 2
     n_future_steps : int = 4
-    k_items : int = 5
     num_epochs : int = 1000
     batch_size : int = 32
     num_workers : int = 4
@@ -104,27 +91,28 @@ class TwoPhaseDiffusionPlanner:
     """
 
     def __init__(self,
-                 input_tensor_shape : Tuple[int, int, int],  # (H, W, C) occ map shape
                  noise_scheduler : DDIMScheduler,
                  n_future_steps,
                  n_obs_steps,
-                 k_items,
-                 num_inference_steps,
+                 k_nearest=5,
+                 num_inference_steps=100,
                  skill_vocab: list = None,  # list of skill name strings; defaults to DEFAULT_SKILL_VOCAB
                  rank=None,
                  local_rank=None,
                  embedding_dim=128,
                  dropout=0.1,
                  num_heads=4,
-                 num_layers=4,
-                 pose_dim=4,
-                 goal_dim=4,
-                 box_pose_dim=4,
-                 N_boxes=None,
-                 static_map_n_channels=1,
+                 num_layers=2,
+                 robot_pose_dim=4,
+                 box_pose_dim=2,
+                 goal_dim=2,
+                 map_size=128,
+                 map_n_channels=1,
                  guidance_scale: float = 2.0,
+                 grad_max_norm: float = 1.0,
+                 n_refine_steps: int = 5,
+                 refine_t_frac: float = 0.1,
                  ddim_eta: float = 0.0,
-                 use_history=True,
                  seed=42,
                  **kwargs
                  ):
@@ -153,21 +141,20 @@ class TwoPhaseDiffusionPlanner:
         else:  # cpu
             self.amp_dtype = torch.bfloat16
 
-        H, W, C = input_tensor_shape
-
-        self.obs_shape = (int(C), int(H), int(W))
-        self.k_items = k_items
+        self.k_nearest = k_nearest
+        self.robot_pose_dim = robot_pose_dim
+        self.box_pose_dim = box_pose_dim
         self.noise_scheduler = noise_scheduler
         self.normalizer = LinearNormalizer()
         self.n_future_steps = n_future_steps
         self.n_obs_steps = n_obs_steps
         self.horizon = self.n_obs_steps + self.n_future_steps
         self.guidance_scale = guidance_scale
+        self.grad_max_norm = grad_max_norm
+        self.n_refine_steps = n_refine_steps
+        self.refine_t_frac = refine_t_frac
         self.ddim_eta = ddim_eta
         self.kwargs = kwargs
-
-        if N_boxes is None:
-            N_boxes = k_items - 2
 
         # store architecture hyperparams for checkpoint reconstruction
         self._arch_hparams = {
@@ -176,11 +163,12 @@ class TwoPhaseDiffusionPlanner:
             'num_layers': num_layers,
             'dropout': dropout,
             'n_obs_steps': n_obs_steps,
-            'pose_dim': pose_dim,
-            'goal_dim': goal_dim,
+            'robot_pose_dim': robot_pose_dim,
             'box_pose_dim': box_pose_dim,
-            'N_boxes': N_boxes,
-            'static_map_n_channels': static_map_n_channels,
+            'goal_dim': goal_dim,
+            'k_nearest': k_nearest,
+            'map_n_channels': map_n_channels,
+            'map_size': map_size
         }
 
         # num of reverse process steps to do when denoising back to actions
@@ -190,14 +178,14 @@ class TwoPhaseDiffusionPlanner:
         skills = DEFAULT_SKILL_VOCAB if skill_vocab is None else skill_vocab
         n_skills = len(skills)
 
-        # K=2: robot + target only; remaining k_items-2 objects go into movable_positions
         model = CausalTrajDecoder(
             D=embedding_dim,
-            pose_dim=pose_dim,
-            goal_dim=goal_dim,
+            robot_pose_dim=robot_pose_dim,
             box_pose_dim=box_pose_dim,
-            N_boxes=N_boxes,
-            static_map_n_channels=static_map_n_channels,
+            goal_dim=goal_dim,
+            N_boxes=k_nearest,
+            map_n_channels=map_n_channels,
+            map_size=map_size,
             num_heads=num_heads,
             num_layers=num_layers,
             n_obs_steps=n_obs_steps,
@@ -221,12 +209,12 @@ class TwoPhaseDiffusionPlanner:
             self.model = model
         
         self.g = torch.Generator(device=str(self.device))
-        self.g.manual_seed(self.seed)
+        self.g.manual_seed(self.seed + (self.rank or 0))
 
     @classmethod
     def from_checkpoint(cls,
                         diff_model_path: str,
-                        eval_cfg: EvalConfigTemporal,
+                        eval_cfg: EvalConfig,
                         trained_DDP: bool = False
                         ):
         noise_scheduler = DDIMScheduler(
@@ -246,14 +234,15 @@ class TwoPhaseDiffusionPlanner:
             arch_hp.pop(k, None)
 
         policy = cls(
-            input_tensor_shape=eval_cfg.input_shape,
             noise_scheduler=noise_scheduler,
             n_future_steps=n_future_steps,
             n_obs_steps=eval_cfg.n_obs_steps,
-            k_items=eval_cfg.k_items,
             num_inference_steps=eval_cfg.num_inference_steps,
             seed=eval_cfg.seed,
             ddim_eta=eval_cfg.ddim_eta,
+            grad_max_norm=eval_cfg.grad_max_norm,
+            n_refine_steps=eval_cfg.n_refine_steps,
+            refine_t_frac=eval_cfg.refine_t_frac,
             **arch_hp,
         )
 
@@ -295,148 +284,163 @@ class TwoPhaseDiffusionPlanner:
 
 
     # ******* Inference ********
-    def _debug_plot_dist_field(self, occ_maps, dist_field, parents, b=0, save_path="debug_dist_field.png"):
-        """
-        Plots the spfa dist field as a heatmap and the shortest path from robot to goal 
-        args: 
-            - parents: parent array from spfa which are flat indexes of its parent cell 
-        """
-        static_np = occ_maps[b, 0].detach().cpu().numpy()
-        movable_np = occ_maps[b, 1].detach().cpu().numpy()
-        goal_np = occ_maps[b, 3].detach().cpu().numpy()
-        df = dist_field[b, 0].detach().cpu().numpy()
-
-        H, W = static_np.shape
-
-        goal_ys, goal_xs = np.where(goal_np > 0)
-        goal_row, goal_col = int(goal_ys.mean()), int(goal_xs.mean())
-
-        robot_row, robot_col = H // 2, W // 2
-
-        # trace path from robot to goal using prev pointers 
-        path_rows, path_cols = [], []
-        parents_ij = np.stack((parents // W, parents % W), axis=2)  # (H, W, 2), converting to ij from flat indexes
-        r, c = robot_row, robot_col
-
-        for _ in range(H * W): 
-            path_rows.append(r)
-            path_cols.append(c)
-
-            if r == goal_row and c == goal_col:
-                break
-
-            pr, pc = parents_ij[r, c]
-            if pr < 0:
-                print("ISSUE: path hit unreachable cell before goal OR it can't reach the goal")
-                break
-
-            r, c = pr, pc
-
-        # --- plot ---
-        fig, axes = plt.subplots(1, 2, figsize=(12, 5))
-
-        # left: distance field
-        df_vis = np.where(df == 0, np.nan, df)  # mask out zero-distance goal cells for contrast
-        im = axes[0].imshow(df_vis, origin='upper', cmap='plasma')
-        plt.colorbar(im, ax=axes[0], label='dist to goal (m)')
-        axes[0].contour(static_np, levels=[0.5], colors='white', linewidths=1)  # obstacle outlines
-        axes[0].scatter(goal_col, goal_row, c='lime', s=80, marker='*', label='goal', zorder=5)
-        if robot_row is not None:
-            axes[0].scatter(robot_col, robot_row, c='cyan', s=60, marker='o', label='robot', zorder=5)
-        axes[0].set_title('SPFA distance field')
-        axes[0].legend(loc='upper right', fontsize=7)
-
-        # right: path overlay on static map
-        axes[1].imshow(static_np, origin='upper', cmap='gray_r')
-        if path_rows:
-            axes[1].plot(path_cols, path_rows, c='red', linewidth=1.5, label='shortest path')
-        axes[1].scatter(goal_col, goal_row, c='lime', s=80, marker='*', label='goal', zorder=5)
-        if robot_row is not None:
-            axes[1].scatter(robot_col, robot_row, c='cyan', s=60, marker='o', label='robot', zorder=5)
-        axes[1].set_title('SPFA path (robot → goal)')
-        axes[1].legend(loc='upper right', fontsize=7)
-
-        fig.tight_layout()
-        plt.savefig(save_path, dpi=120)
-        plt.close(fig)
-        print(f"[debug] dist field plot saved to {save_path}")
-
     def sample_future_poses(self,
-                            pose_history_norm: torch.Tensor,   # (B, To, 2, pose_dim) normalized
-                            goal_pose: torch.Tensor,           # (B, goal_dim) normalized
-                            movable_positions: torch.Tensor,   # (B, N_boxes, box_pose_dim) normalized
-                            static_map: torch.Tensor,          # (B, 1, H, W) raw binary
-                            target_pose: torch.Tensor,         # (B, box_pose_dim) normalized
-                            skill_token: torch.Tensor,         # (B,)
+                            robot_history_norm: torch.Tensor,
+                            target_history_norm: torch.Tensor,
+                            target_pose_norm: torch.Tensor,
+                            goal_pose_norm: torch.Tensor,
+                            movable_positions: torch.Tensor,
+                            static_map: torch.Tensor,
+                            movable_map: torch.Tensor,
+                            box_mask: torch.Tensor,
+                            skill_token: torch.Tensor,
                             use_ema: bool = True,
                             generator=None,
-                            ) -> Tuple[torch.Tensor, torch.Tensor]:
+                            # guidance params
+                            goal_unnorm: torch.Tensor = None,
+                            target_current_unnorm: torch.Tensor = None,
+                            ):
         """
-        Option A: fully denoise robot first, then fully denoise object.
+        args:
+            robot_history_norm: (B, To, robot_pose_dim) normalized
+            target_history_norm: (B, To, box_pose_dim) normalized
+            target_pose_norm: (B, box_pose_dim) normalized target box pose at obs_step (adaLN cond)
+            goal_pose_norm: (B, goal_dim) normalized
+            movable_positions: (B, N_boxes, n_obs, box_pose_dim) normalized
+            static_map: (B, 1, H, W)
+            movable_map: (B, 1, H, W)
+            box_mask: (B, N_boxes) bool
+            skill_token: (B,)
+            goal_unnorm: (B, 2) unnormalized
+            target_current_unnorm: (B, 2) unnormalized
+        Sequential sampling: fully denoise robot (Phase A), then fully denoise object (Phase B).
         Phase B always sees clean robot trajectory — matches teacher forcing.
 
-        Returns: robot_future, object_future — both (B, Tp, pose_dim) normalized
+        When goal_unnorm is provided, applies post-hoc refinement:
+        updates robot traj via ∇_{τ^R_0} C(τ̂^O_0(τ^O_t, τ^R_0)) backpropped through Phase B,
+        then re-runs Phase B with the refined robot.
+
+        Returns: robot_future (B, Tp, robot_pose_dim), object_future (B, Tp, box_pose_dim) — normalized
         """
         device = self.device
         model = self.ema_model if use_ema else self.model
-        B = pose_history_norm.shape[0]
+        B = robot_history_norm.shape[0]
         To, Tp = self.n_obs_steps, self.n_future_steps
-        pose_dim = pose_history_norm.shape[-1]
 
         scheduler = self.noise_scheduler
         scheduler.set_timesteps(self.num_inference_steps, device=device)
 
-        robot_prefix  = pose_history_norm[:, :, 0, :]       # (B, To, pose_dim)
-        object_prefix = pose_history_norm[:, :, 1, :]       # (B, To, pose_dim)
+        scene_tokens, scene_kpm = model.encoder_scene(movable_positions, static_map, movable_map, box_mask)
 
-        scene_tokens = model.encoder_scene(movable_positions, static_map, target_pose)
-
-        # ── Loop 1: fully denoise robot trajectory ──
-        robot_future = torch.randn((B, Tp, pose_dim), device=device, generator=generator)
+        # Phase A: fully denoise robot trajectory
+        robot_future = torch.randn((B, Tp, self.robot_pose_dim), device=device, generator=generator)
 
         for t in scheduler.timesteps:
             timestep = int(t.item())
             t_batch = torch.full((B,), timestep, device=device, dtype=torch.long)
 
-            # inpaint: prefix is always clean
-            robot_window = torch.cat([robot_prefix, robot_future], dim=1)   # (B, To+Tp, pose_dim)
+            robot_window = torch.cat([robot_history_norm, robot_future], dim=1)
 
             with torch.no_grad():
                 with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
                     robot_eps_full = model.forward_phase(
-                        robot_window, t_batch, skill_token, goal_pose,
-                        scene_tokens, phase="A")
+                        robot_window, t_batch, skill_token, goal_pose_norm,
+                        target_pose_norm, scene_tokens, scene_kpm, phase="A")
 
-            robot_eps = robot_eps_full[:, To:]  # (B, Tp, pose_dim) — future noise pred only
-
-            # DDIM reverse step
+            robot_eps = robot_eps_full[:, To:]  # (B, Tp, robot_pose_dim)
             robot_future = scheduler.step(robot_eps, timestep, robot_future, eta=self.ddim_eta).prev_sample
 
-        # ── Loop 2: fully denoise object trajectory ──
-        # robot is now clean — use full window as Phase B context
-        robot_clean_window = torch.cat([robot_prefix, robot_future], dim=1)  # (B, To+Tp, pose_dim)
-
-        object_future = torch.randn((B, Tp, pose_dim), device=device, generator=generator)
+        # Phase B: fully denoise object trajectory
+        robot_clean_window = torch.cat([robot_history_norm, robot_future], dim=1)
+        object_future = torch.randn((B, Tp, self.box_pose_dim), device=device, generator=generator)
 
         for t in scheduler.timesteps:
             timestep = int(t.item())
             t_batch = torch.full((B,), timestep, device=device, dtype=torch.long)
 
-            object_window = torch.cat([object_prefix, object_future], dim=1)
+            object_window = torch.cat([target_history_norm, object_future], dim=1)
 
             with torch.no_grad():
                 with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
                     object_eps_full = model.forward_phase(
-                        object_window, t_batch, skill_token, goal_pose,
-                        scene_tokens, phase="B",
+                        object_window, t_batch, skill_token, goal_pose_norm,
+                        target_pose_norm, scene_tokens, scene_kpm, phase="B",
                         robot_window=robot_clean_window)
 
             object_eps = object_eps_full[:, To:]
-
-            # DDIM reverse step
             object_future = scheduler.step(object_eps, timestep, object_future, eta=self.ddim_eta).prev_sample
 
-        return robot_future, object_future  # both (B, Tp, pose_dim)
+        # update robot traj by guidance cost through Phase B -> post refinement
+        do_guidance = (goal_unnorm is not None and target_current_unnorm is not None)
+        if do_guidance:
+            T_train = scheduler.config.num_train_timesteps
+            refine_t = max(1, int(T_train * self.refine_t_frac))
+
+            is_push = (skill_token != 0)
+
+            if is_push.any():
+                for _ in range(self.n_refine_steps):
+                    robot_future = robot_future.detach().requires_grad_(True)
+                    robot_clean_window = torch.cat([robot_history_norm, robot_future], dim=1)
+
+                    # noise current obj estimate at moderate t
+                    t_refine = torch.full((B,), refine_t, device=device, dtype=torch.long)
+                    refine_noise = torch.randn_like(object_future)
+                    obj_noised = scheduler.add_noise(object_future.detach(), refine_noise, t_refine)
+                    obj_window = torch.cat([target_history_norm, obj_noised], dim=1)
+
+                    # ! forward Phase B with grad — gradient flows through robot_window conditioning
+                    with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
+                        obj_eps_full = model.forward_phase(
+                            obj_window, t_refine, skill_token, goal_pose_norm,
+                            target_pose_norm, scene_tokens, scene_kpm, phase="B",
+                            robot_window=robot_clean_window)
+                    obj_eps = obj_eps_full[:, To:].float()
+
+                    alpha_bar_refine = scheduler.alphas_cumprod[refine_t].to(device)
+                    obj_x0_hat = tweedie_x0(obj_noised, obj_eps, alpha_bar_refine)
+
+                    # unnormalize for cost -> cost operates on world coords
+                    obj_x0_unnorm = self.normalizer.unnormalize(
+                        {'target_traj': obj_x0_hat})['target_traj']
+
+                    cost = guidance_cost(
+                        target_traj_unnorm=obj_x0_unnorm,
+                        goal_unnorm=goal_unnorm,
+                        target_current_unnorm=target_current_unnorm,
+                    )
+
+                    grad = torch.autograd.grad(cost, robot_future)[0]
+
+                    # clip gradient norm per sample
+                    gn = grad.reshape(B, -1).norm(dim=-1, keepdim=True).reshape(B, 1, 1)
+                    grad = grad * torch.clamp(self.grad_max_norm / (gn + 1e-8), max=1.0)
+
+                    push_mask = is_push.float()[:, None, None]  # (B, 1, 1)
+                    robot_future = robot_future.detach() - self.guidance_scale * grad * push_mask
+
+                # re-run Phase B with the refined robot trajectory
+                # TODO: add some debugging plot to check that this is actually refined 
+                robot_clean_window = torch.cat([robot_history_norm, robot_future.detach()], dim=1)
+                object_future = torch.randn((B, Tp, self.box_pose_dim), device=device, generator=generator)
+
+                for t in scheduler.timesteps:
+                    timestep = int(t.item())
+                    t_batch = torch.full((B,), timestep, device=device, dtype=torch.long)
+
+                    object_window = torch.cat([target_history_norm, object_future], dim=1)
+
+                    with torch.no_grad():
+                        with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
+                            object_eps_full = model.forward_phase(
+                                object_window, t_batch, skill_token, goal_pose_norm,
+                                target_pose_norm, scene_tokens, scene_kpm, phase="B",
+                                robot_window=robot_clean_window)
+
+                    object_eps = object_eps_full[:, To:]
+                    object_future = scheduler.step(object_eps, timestep, object_future, eta=self.ddim_eta).prev_sample
+
+        return robot_future, object_future
 
     # TODO: update
     @torch.no_grad()
@@ -516,10 +520,11 @@ class TwoPhaseDiffusionPlanner:
         os.makedirs(cfg.ckpt_dir, exist_ok=True)
         
         horizon = cfg.n_obs_steps + cfg.n_future_steps
-        train_ds = AreaClearingDataset(
+        train_ds = Dataset(
             cfg.zarr_path,
             horizon=horizon,
             n_obs=cfg.n_obs_steps,
+            k_nearest=self.k_nearest,
             val_ratio=cfg.val_ratio,
             seed=cfg.seed,
         )
@@ -608,16 +613,31 @@ class TwoPhaseDiffusionPlanner:
             train_robot_losses = []
             train_obj_losses = []
             show_bar = (epoch % 10 == 0)
-            
+
+            # attention logging: enable on first batch every 10 epochs (rank 0 only)
+            log_attn = show_bar and (self.rank in (0, None))
+            raw_model = self.model.module if isinstance(self.model, DDP) else self.model
+            if log_attn:
+                for block in raw_model.blocks:
+                    block._log_attn = True
+
             if self.rank is not None and self.local_rank is not None:
                 train_sampler.set_epoch(epoch)
-            
+
             for batch_idx, batch in enumerate(train_dataloader):
                 # device transfer
                 batch = dict_apply(batch, lambda x: x.to(device, non_blocking=True))
-                
+
                 # compute loss
                 loss, robot_loss, obj_loss = self.compute_loss(batch)
+
+                # log cross-attention diagnostics after first batch
+                if log_attn and batch_idx == 0:
+                    log_cross_attention(raw_model, writer, epoch)
+                    for block in raw_model.blocks:
+                        block._log_attn = False
+                    log_attn = False
+
                 loss.backward()
                 
                 # NOTE: did this to check if params were updating in the encoder, they are
@@ -711,36 +731,38 @@ class TwoPhaseDiffusionPlanner:
 
                         # reconstruction MSE: one-step x0 prediction at multiple t values
                         if vbatch_idx < sample_batches:
-                            pose_v = vbatch['pose'].float()                          # (B, T, 2, 4)
-                            goal_pose_v = vbatch['goal_pose'].float()                # (B, 4)
-                            movable_v = vbatch['movable_positions'].float()          # (B, K_extra, 4)
-                            target_pose_v = vbatch['target_pose'].float()            # (B, 4)
+                            robot_traj_v = vbatch['robot_traj'].float()              # (B, T, 4)
+                            target_traj_v = vbatch['target_traj'].float()            # (B, T, 2)
+                            goal_pose_v = vbatch['goal_pose'].float()                # (B, 2)
+                            target_pose_v = vbatch['target_pose'].float()            # (B, 2)
+                            movable_v = vbatch['movable_positions'].float()          # (B, K, n_obs, 2)
+                            box_mask_v = vbatch['box_mask'].bool()                   # (B, K)
                             static_map_v = vbatch['static_map'].float()              # (B, 1, H, W)
+                            movable_map_v = vbatch['movable_map'].float()            # (B, 1, H, W)
                             skill_tok_v = vbatch['skill_token'].long()               # (B,)
                             valid_len_v = vbatch['valid_len'].long()                 # (B,)
 
                             nvbatch = self.normalizer.normalize({
-                                'pose': pose_v,
+                                'robot_traj': robot_traj_v,
+                                'target_traj': target_traj_v,
                                 'goal_pose': goal_pose_v,
-                                'movable_positions': movable_v,
                                 'target_pose': target_pose_v,
+                                'movable_positions': movable_v,
                             })
-                            npose_v = nvbatch['pose']                                # (B, T, 2, 4)
+                            robot_traj_v = nvbatch['robot_traj']                     # (B, T, 4)
+                            target_traj_v = nvbatch['target_traj']                   # (B, T, 2)
                             goal_pose_v = nvbatch['goal_pose']
-                            movable_v = nvbatch['movable_positions']
                             target_pose_v = nvbatch['target_pose']
+                            movable_v = nvbatch['movable_positions']
 
                             To = self.n_obs_steps
-                            robot_v = npose_v[:, :, 0, :]     # (B, T, 4)
-                            obj_v = npose_v[:, :, 1, :]       # (B, T, 4)
-                            robot_hist_v = robot_v[:, :To]
-                            robot_future_v = robot_v[:, To:]  # (B, Ta, 4)
-                            obj_hist_v = obj_v[:, :To]
-                            obj_future_v = obj_v[:, To:]      # (B, Ta, 4)
+                            robot_hist_v = robot_traj_v[:, :To]
+                            robot_future_v = robot_traj_v[:, To:]    # (B, Ta, 4)
+                            obj_hist_v = target_traj_v[:, :To]
+                            obj_future_v = target_traj_v[:, To:]     # (B, Ta, 2)
 
-                            B_v = npose_v.shape[0]
+                            B_v = robot_traj_v.shape[0]
                             Ta = robot_future_v.shape[1]
-                            pose_dim = robot_future_v.shape[-1]
 
                             valid_future_len = (valid_len_v - To).clamp(min=0, max=Ta)
                             future_mask = (
@@ -762,7 +784,8 @@ class TwoPhaseDiffusionPlanner:
 
                                 robot_win = torch.cat([robot_hist_v, r_noised], dim=1)
                                 obj_win = torch.cat([obj_hist_v, o_noised], dim=1)
-                                robot_tf_v = robot_v + 0.05 * torch.randn_like(robot_v)
+                                tf_noise_v = torch.randn(robot_traj_v.shape, device=device, dtype=robot_traj_v.dtype, generator=self.g)
+                                robot_tf_v = robot_traj_v + 0.05 * tf_noise_v
 
                                 for mdl, mse_dict in [(self.model, recon_mses_by_t),
                                                        (self.ema_model, recon_ema_mses_by_t)]:
@@ -770,8 +793,10 @@ class TwoPhaseDiffusionPlanner:
                                         r_eps, o_eps = mdl(
                                             robot_window=robot_win, obj_window=obj_win,
                                             diffusion_t=t_bv, skill_token=skill_tok_v,
-                                            goal_pose=goal_pose_v, other_box_poses=movable_v,
-                                            static_map=static_map_v, target_pose=target_pose_v,
+                                            goal_pose=goal_pose_v, target_pose=target_pose_v,
+                                            other_box_poses=movable_v,
+                                            static_map=static_map_v, movable_map=movable_map_v,
+                                            box_mask=box_mask_v,
                                             robot_window_for_phase_b=robot_tf_v)
 
                                     # one-step x0 prediction (direct inversion)
@@ -875,28 +900,33 @@ class TwoPhaseDiffusionPlanner:
         if model is None:
             model = self.model
 
-        # --- batch keys ---
-        pose = batch['pose'].float()                             # (B, T, 2, 4)
-        goal_pose = batch['goal_pose'].float()                   # (B, 4)
-        movable_positions = batch['movable_positions'].float()   # (B, K_extra, 4)
-        target_pose = batch['target_pose'].float()               # (B, 4)
-        static_map = batch['static_map'].float()                 # (B, 1, H, W)
-        skill_token = batch['skill_token'].long()                # (B,)
-        valid_len = batch['valid_len'].long()                    # (B,)
+        # --- batch keys (from Dataset) ---
+        robot_traj = batch['robot_traj'].float()               # (B, T, 4)
+        target_traj = batch['target_traj'].float()             # (B, T, 2)
+        goal_pose = batch['goal_pose'].float()                 # (B, 2)
+        target_pose = batch['target_pose'].float()             # (B, 2)
+        movable_positions = batch['movable_positions'].float() # (B, K, n_obs, 2)
+        box_mask = batch['box_mask'].bool()                    # (B, K)
+        static_map = batch['static_map'].float()               # (B, 1, H, W)
+        movable_map = batch['movable_map'].float()             # (B, 1, H, W)
+        skill_token = batch['skill_token'].long()              # (B,)
+        valid_len = batch['valid_len'].long()                  # (B,)
 
-        # --- normalize continuous inputs (not static_map, skill_token) ---
+        # --- normalize continuous inputs ---
         nbatch = self.normalizer.normalize({
-            'pose': pose,
+            'robot_traj': robot_traj,
+            'target_traj': target_traj,
             'goal_pose': goal_pose,
-            'movable_positions': movable_positions,
             'target_pose': target_pose,
+            'movable_positions': movable_positions,
         })
-        npose = nbatch['pose']                                   # (B, T, 2, 4)
-        goal_pose = nbatch['goal_pose']                          # (B, 4)
-        movable_positions = nbatch['movable_positions']          # (B, K_extra, 4)
-        target_pose = nbatch['target_pose']                      # (B, 4)
-        B = npose.shape[0]
-        pose_dim = npose.shape[-1]  # 4
+        robot_traj = nbatch['robot_traj']                      # (B, T, 4)
+        target_traj = nbatch['target_traj']                    # (B, T, 2)
+        goal_pose = nbatch['goal_pose']                        # (B, 2)
+        target_pose = nbatch['target_pose']                    # (B, 2)
+        movable_positions = nbatch['movable_positions']        # (B, K, n_obs, 2)
+
+        B = robot_traj.shape[0]
         To = self.n_obs_steps
         Ta = self.n_future_steps
 
@@ -904,14 +934,11 @@ class TwoPhaseDiffusionPlanner:
             0, self.noise_scheduler.config.num_train_timesteps, (B,), device=device
         ).long()
 
-        # split robot (k=0) and object (k=1) trajectories
-        robot_full = npose[:, :, 0, :]    # (B, T, 4)
-        obj_full = npose[:, :, 1, :]      # (B, T, 4)
-
-        robot_hist = robot_full[:, :To]   # (B, To, 4)
-        robot_future_clean = robot_full[:, To:]  # (B, Ta, 4)
-        obj_hist = obj_full[:, :To]       # (B, To, 4)
-        obj_future_clean = obj_full[:, To:]  # (B, Ta, 4)
+        # split history and future
+        robot_hist = robot_traj[:, :To]              # (B, To, 4)
+        robot_future_clean = robot_traj[:, To:]      # (B, Ta, 4)
+        obj_hist = target_traj[:, :To]               # (B, To, 2)
+        obj_future_clean = target_traj[:, To:]       # (B, Ta, 2)
 
         # valid-step mask
         valid_future_len = (valid_len - To).clamp(min=0, max=Ta)
@@ -919,7 +946,7 @@ class TwoPhaseDiffusionPlanner:
             torch.arange(Ta, device=device)[None, :] < valid_future_len[:, None]
         ).float()  # (B, Ta)
 
-        # add noise independently to robot and object futures (standard DDIM forward process)
+        # add noise independently to robot and object futures
         robot_eps = torch.randn(robot_future_clean.shape, device=device, dtype=robot_future_clean.dtype, generator=self.g)
         robot_noised = self.noise_scheduler.add_noise(robot_future_clean, robot_eps, timesteps)
 
@@ -927,12 +954,13 @@ class TwoPhaseDiffusionPlanner:
         obj_noised = self.noise_scheduler.add_noise(obj_future_clean, obj_eps, timesteps)
 
         # build full windows: [clean history | noisy future]
-        robot_window = torch.cat([robot_hist, robot_noised], dim=1)  # (B, T, 4)
-        obj_window = torch.cat([obj_hist, obj_noised], dim=1)       # (B, T, 4)
+        robot_window = torch.cat([robot_hist, robot_noised], dim=1)   # (B, T, 4)
+        obj_window = torch.cat([obj_hist, obj_noised], dim=1)        # (B, T, 2)
 
         # teacher forcing for phase B: GT robot with small noise
         tf_noise_std = 0.05
-        robot_tf = robot_full + tf_noise_std * torch.randn_like(robot_full)
+        tf_noise = torch.randn(robot_traj.shape, device=device, dtype=robot_traj.dtype, generator=self.g)
+        robot_tf = robot_traj + tf_noise_std * tf_noise
 
         with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
             robot_pred, obj_pred = model(
@@ -941,19 +969,21 @@ class TwoPhaseDiffusionPlanner:
                 diffusion_t=timesteps,
                 skill_token=skill_token,
                 goal_pose=goal_pose,
+                target_pose=target_pose,
                 other_box_poses=movable_positions,
                 static_map=static_map,
-                target_pose=target_pose,
+                movable_map=movable_map,
+                box_mask=box_mask,
                 robot_window_for_phase_b=robot_tf,
-            )  # both (B, T, 4) — noise preds for full window
+            )  # robot_pred: (B, T, 4), obj_pred: (B, T, 2)
 
             # slice future portion only for loss
             robot_pred_future = robot_pred[:, To:]  # (B, Ta, 4)
-            obj_pred_future = obj_pred[:, To:]      # (B, Ta, 4)
+            obj_pred_future = obj_pred[:, To:]      # (B, Ta, 2)
 
             # per-step MSE, masked by valid_len
             robot_mse = ((robot_pred_future - robot_eps) ** 2).mean(dim=-1)  # (B, Ta)
-            obj_mse = ((obj_pred_future - obj_eps) ** 2).mean(dim=-1)       # (B, Ta)
+            obj_mse = ((obj_pred_future - obj_eps) ** 2).mean(dim=-1)        # (B, Ta)
 
             # zero out object loss for NavigateTo (token 0) — object is stationary
             obj_skill_mask = (skill_token != 0).float()[:, None]  # (B, 1)

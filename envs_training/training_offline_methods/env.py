@@ -365,10 +365,10 @@ class BoxPushTrainingEnv(BaseEnv):
             if any(math.hypot(bx - ox, by - oy) < min_sep for ox, oy in occupied):
                 continue
 
-            angle = random.choice([0.0, math.pi / 2])
+            # angle = random.choice([0.0, math.pi / 2])
             body = pymunk.Body(body_type=pymunk.Body.DYNAMIC)
             body.position = (bx, by)
-            body.angle = angle
+            body.angle = 0.0
             shape = pymunk.Poly(body, box_verts)
             shape.density = self.box_density
             shape.elasticity = 0.01

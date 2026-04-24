@@ -1,0 +1,25 @@
+# Spread clusters test environment — fixed goal layout
+# Three 2×1 clusters placed far apart across the arena
+# 2 vertical clusters, 1 horizontal cluster, 6 goals total
+# Large static obstacle in center
+#
+# spacing = box_side (0.08m) + 2 * tolerance (0.02m) = 0.12m
+#
+#   A1          B1     <- upper row  (y=0.12)
+#   A0   [obs]  B0     <- lower row  (y=0.00)
+#       C0  C1         <- bottom     (y=-0.40)
+
+goals:
+  # cluster A — vertical, far left
+  - [-0.70,  0.00]
+  - [-0.70,  0.12]
+  # cluster B — vertical, far right
+  - [ 0.70,  0.00]
+  - [ 0.70,  0.12]
+  # cluster C — horizontal, lower center
+  - [-0.06, -0.40]
+  - [ 0.06, -0.40]
+
+static_obstacles:
+  - position: [0.0, 0.0]
+    dims: [0.20, 0.20]

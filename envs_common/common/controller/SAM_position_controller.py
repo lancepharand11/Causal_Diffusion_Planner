@@ -7,6 +7,10 @@ from skimage.measure import approximate_polygon
 
 import spfa
 
+"""
+from benchnpin
+"""
+
 # Helper functions
 
 def restrict_heading_range(heading):
@@ -30,7 +34,7 @@ def pixel_indices_to_position(pixel_i, pixel_j, image_shape, local_map_pixels_pe
     y = (image_shape[0] / 2 - pixel_i) / local_map_pixels_per_meter
     return x, y
 
-class PositionController:
+class SAMPositionController:
     def __init__(self, cfg, robot_radius, map_width, map_height, 
                  configuration_space, configuration_space_thin, closest_cspace_indices,
                  local_map_pixel_width, local_map_width, local_map_pixels_per_meter,

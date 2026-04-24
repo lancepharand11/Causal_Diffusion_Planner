@@ -3,9 +3,9 @@
 #SBATCH --job-name=temporal_diffusion_policy  
 #SBATCH --nodes=1
 #SBATCH --tasks-per-node=2
-#SBATCH --gres=gpu:4
+#SBATCH --gres=gpu:2
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=128G
+#SBATCH --mem=64G
 #SBATCH --time=48:00:00
 #SBATCH --mail-user=l2pharan@uwaterloo.ca
 #SBATCH --mail-type=ALL
@@ -42,10 +42,12 @@ virtualenv --no-download "$SLURM_TMPDIR/env"
 source "$SLURM_TMPDIR/env/bin/activate"
 
 pip install --no-index --upgrade pip
+pip install --no-index "setuptools<82"
 pip install --no-index -r trajectory_planner/requirements.txt
+# pip install --no-index --force-reinstall "setuptools<82"
 
 # transfer data to the compute node's local storage, recommended from alliance docs
-DATA_SRC="/home/lancep11/projects/aip-sl2smith/lancep11/Temporal_diffusion/data_diffusion_sam/area_clearing/processed.zarr"
+DATA_SRC="/home/lancep11/projects/aip-sl2smith/lancep11/Causal_Diffusion_Planner/data/training_episodes/combined_120_418_422.zarr"
 DATA_DST="$SLURM_TMPDIR/replay.zarr"
 rsync -a "$DATA_SRC/" "$DATA_DST/"
 EOF
@@ -56,8 +58,8 @@ source $SLURM_TMPDIR/env/bin/activate
 # python -c "import cv2; print('cv2', cv2.__version__)"
 export ZARR_PATH="$SLURM_TMPDIR/replay.zarr"
 
-pip check || { echo "Dependency problems"; exit 1; }
-
+# pip check || { echo "Dependency problems"; exit 1; }
+pip check || echo "WARN: pip check reported issues"
 
 # create output directories 
 RUN_DIR="$PKG_DIR/trajectory_planner/runs_temporal_diff_planner"

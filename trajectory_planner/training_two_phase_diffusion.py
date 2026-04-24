@@ -70,14 +70,9 @@ def main():
     parser.add_argument("--seed", type=int, default=default_cfg.seed)
     parser.add_argument("--zarr_path", type=str, default=str(default_cfg.zarr_path))
 
-    # occupancy map shape: (H, W, C)
-    parser.add_argument("--occ_map_h", type=int, default=128)
-    parser.add_argument("--occ_map_w", type=int, default=128)
-    parser.add_argument("--occ_map_c", type=int, default=4)
-
     parser.add_argument("--n_obs_steps", type=int, default=default_cfg.n_obs_steps)
     parser.add_argument("--n_future_steps", type=int, default=default_cfg.n_future_steps)
-    parser.add_argument("--k_items", type=int, default=default_cfg.k_items)
+    parser.add_argument("--k_nearest", type=int, default=5)
     parser.add_argument("--num_inference_steps", type=int, default=100)
 
     # model architecture
@@ -128,8 +123,7 @@ def main():
 
     if rank in (0, None):
         print(f"[Config] zarr_path={args.zarr_path}")
-        print(f"[Config] n_obs_steps={args.n_obs_steps}, n_future_steps={args.n_future_steps}")
-        print(f"[Config] occ_map shape=({args.occ_map_h}, {args.occ_map_w}, {args.occ_map_c})")
+        print(f"[Config] n_obs_steps={args.n_obs_steps}, n_future_steps={args.n_future_steps}, k_nearest={args.k_nearest}")
 
     noise_scheduler = DDIMScheduler(
         num_train_timesteps=args.scheduler_steps,
@@ -145,7 +139,6 @@ def main():
         zarr_path=Path(args.zarr_path),
         n_obs_steps=args.n_obs_steps,
         n_future_steps=args.n_future_steps,
-        k_items=args.k_items,
         num_epochs=args.epochs,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
@@ -165,11 +158,10 @@ def main():
     )
 
     policy = PlannerClass(
-        input_tensor_shape=(args.occ_map_h, args.occ_map_w, args.occ_map_c),
         noise_scheduler=noise_scheduler,
         n_future_steps=args.n_future_steps,
         n_obs_steps=args.n_obs_steps,
-        k_items=args.k_items,
+        k_nearest=args.k_nearest,
         num_inference_steps=args.num_inference_steps,
         rank=rank,
         local_rank=local_rank,

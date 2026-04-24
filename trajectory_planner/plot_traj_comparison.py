@@ -44,7 +44,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from data.area_clearing_dataset import AreaClearingDataset
+from trajectory_planner.dataset import AreaClearingDataset
 
 
 def load_policy(ckpt_path, model_type, eval_cfg, trained_ddp):
