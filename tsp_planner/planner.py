@@ -2,38 +2,14 @@
 The TSP high-level planner.
 """
 
-from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
 
 import skills.types
-from gtsp_planner.solve_tsp import solve_with_lkh
+from tsp_planner.solve_tsp import solve_with_lkh
 
-
-@dataclass
-class BoxState:
-    name: str           # e.g. "box_0"
-    position: np.ndarray  # (2,)
-    angle: float
-    in_contact_with_robot: bool
-
-
-@dataclass
-class GoalState:
-    name: str           # e.g. "goal_0"
-    position: np.ndarray  # (2,)
-    dims: tuple[float, float]
-
-
-@dataclass
-class PlannerState:
-    robot_position: np.ndarray  # (2,)
-    robot_angle: float
-    boxes: list[BoxState] = field(default_factory=list)
-    goals: list[GoalState] = field(default_factory=list)
-    occupancy_map: Optional[np.ndarray] = None
-
+from tsp_planner.core import BoxState, GoalState, PlannerState
 
 class GTSPPlanner:
     """High-level planner: snapshot -> GTSP graph -> ordered visit sequence."""
@@ -97,6 +73,4 @@ class GTSPPlanner:
 
     def solve(self) -> list[str]:
         """Build the GTSP graph from self.state and return an ordered box visit sequence."""
-        
-        tour = solve_with_lkh(self.state)
-        print(tour)
+        return solve_with_lkh(self.state)

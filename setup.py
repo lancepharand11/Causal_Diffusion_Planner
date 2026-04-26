@@ -32,6 +32,7 @@ packages = find_packages(
         "envs_training*",
         "skills*",
         "trajectory_planner*",
+        "tsp_planner*",
     ]
 ) + find_namespace_packages(
     include=["envs_common.common*"],

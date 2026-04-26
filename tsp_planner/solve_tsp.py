@@ -4,13 +4,13 @@ Run LKH on the planning graph and return the visit order.
 
 import shutil
 
-from gtsp_planner.create_graph import (
+from tsp_planner.create_graph import (
     END,
     START,
     build_planning_graph,
     graph_to_tsplib_atsp,
 )
-from gtsp_planner.planner import PlannerState
+from tsp_planner.core import PlannerState
 
 
 def solve_with_lkh(

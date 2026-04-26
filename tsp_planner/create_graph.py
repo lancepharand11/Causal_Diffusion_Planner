@@ -18,11 +18,10 @@ from io import StringIO
 import networkx as nx
 import numpy as np
 
-from gtsp_planner.planner import PlannerState
+from tsp_planner.core import PlannerState
 
 START = "start"
 END = "end"
-
 
 def _euclid(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.linalg.norm(a - b))
@@ -59,7 +58,7 @@ def graph_to_tsplib_atsp(
     graph: nx.DiGraph,
     name: str = "planner",
     scale: float = 1000.0,
-    missing_weight: int = 10**8,
+    missing_weight: int = 10**6,
 ) -> tuple[str, list[str]]:
     """
     Serialize the directed graph as a TSPLIB ATSP problem string.
@@ -83,7 +82,8 @@ def graph_to_tsplib_atsp(
     matrix = np.full((n, n), missing_weight, dtype=np.int64)
     for u, v, data in graph.edges(data=True):
         matrix[idx[u], idx[v]] = int(round(data["weight"] * scale))
-    np.fill_diagonal(matrix, missing_weight)
+    # LKH ATSP requires 0 on the diagonal; non-zero entries trigger SIGABRT
+    np.fill_diagonal(matrix, 0)
 
     buf = StringIO()
     buf.write(f"NAME : {name}\n")

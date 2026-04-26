@@ -19,3 +19,4 @@ pygame
 opencv-python
 pynput
 git+https://github.com/rdesc/pydubins.git
+lkh
