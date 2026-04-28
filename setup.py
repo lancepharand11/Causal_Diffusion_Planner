@@ -1,58 +1,58 @@
-# TODO: update this
-
-
-from setuptools import setup, find_packages
 import os
-import re
-import subprocess
 
-#base directory
+from setuptools import find_namespace_packages, find_packages, setup
+
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 
-with open("README.md", "r") as fh:
-    long_description = fh.read()
 
 def read_requirements(filename):
-    """
-    Extract requirements from a pip formatted requirements file
-    """
-    filepath = os.path.join(BASE_DIR, filename)  
-    if os.path.isfile(filepath):
-        with open(filepath) as f:
-            return [
-                line.strip() 
-                for line in f 
-                if line.strip() and not line.startswith("#") and not line.startswith("git+")
-            ]
-    return []
-
-def get_git_dependencies(filename):
-    """Extract Git-based dependencies from requirements.txt."""
+    # Skip git+ URLs — install those via `pip install -r requirements.txt`
+    # before `pip install -e .`. PEP 508 direct URLs in install_requires
+    # get stripped from generated metadata in some pip/setuptools combos.
     filepath = os.path.join(BASE_DIR, filename)
-    git_deps = []
-    if os.path.isfile(filepath):
-        with open(filepath) as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("git+"):
-                    git_deps.append(line)
-    return git_deps
+    if not os.path.isfile(filepath):
+        return []
+    with open(filepath) as f:
+        return [
+            line.strip()
+            for line in f
+            if line.strip()
+            and not line.startswith("#")
+            and not line.startswith("git+")
+        ]
+
+
+with open(os.path.join(BASE_DIR, "README.md")) as fh:
+    long_description = fh.read()
+
+packages = find_packages(
+    include=[
+        "envs_common*",
+        "envs_test*",
+        "envs_training*",
+        "skills*",
+        "trajectory_planner*",
+        "tsp_planner*",
+    ]
+) + find_namespace_packages(
+    include=["envs_common.common*"],
+)
 
 setup(
-    name="benchnpin",
-    version="0.1.1",
+    name="causal_diffusion_planner",
+    version="0.1.0",
     license="MIT",
-    description= "Benchmarking Non-prehensile Interactive Navigation",
+    description="Causal Diffusion Planner",
     long_description=long_description,
-    long_description_content_type='text/markdown',
-    url= "https://github.com/IvanIZ/BenchNPIN",
-    install_requires= read_requirements("requirements.txt"),
-    dependency_links=get_git_dependencies("requirements.txt"),
+    long_description_content_type="text/markdown",
+    install_requires=read_requirements("requirements.txt"),
     python_requires=">=3.10",
-    packages=find_packages() , 
+    packages=packages,
     include_package_data=True,
-    package_data={"benchnpin": ["**/*.yaml"] , 
-                  "benchnpin": ["**/*.pk"]},
+    package_data={
+        "envs_test": ["*.yaml"],
+        "envs_training": ["**/*.yaml"],
+    },
     classifiers=[
         "Programming Language :: Python :: 3.10",
         "License :: OSI Approved :: MIT License",
