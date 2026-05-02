@@ -721,6 +721,10 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
         from trajectory_planner.sequential_diffusion import TwoPhaseDiffusionPlanner
         policy = TwoPhaseDiffusionPlanner.from_checkpoint(
             ckpt_path, eval_cfg, trained_DDP=trained_DDP)
+    elif model_type == "Diffusion Policy":
+        from baselines.DiffusionPolicy.policy import DiffusionUnetImagePolicy
+        policy = DiffusionUnetImagePolicy.from_checkpoint(
+            ckpt_path, eval_cfg, trained_DDP=trained_DDP)
     else:
         raise ValueError(f"Unknown model_type: {model_type}")
 
