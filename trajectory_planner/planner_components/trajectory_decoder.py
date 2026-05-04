@@ -2,7 +2,9 @@ import torch.nn as nn
 import torch
 # from trajectory_planner.planner_components.attention import Attention
 # from trajectory_planner.planner_components.pose_mlp import PoseDecoder, PoseEncoder
-from trajectory_planner.planner_components.obs_encoder import ObsEncoder, PatchObsEncoder
+from trajectory_planner.planner_components.obs_encoder import (
+    ObsEncoder, PatchObsEncoder, SegmentedMapEncoder,
+)
 # from trajectory_planner.planner_components.diffusion_components import SinusoidalPosEmb
 
 import math
@@ -17,6 +19,12 @@ Based on
     - DiT: https://github.com/facebookresearch/DiT
     - Diffusion policy: https://github.com/real-stanford/diffusion_policy
 """
+
+R = lambda theta: np.asarray([
+    [np.cos(theta), -np.sin(theta)],
+    [np.sin(theta), np.cos(theta)]
+])
+
 
 class ZeroScaleMod(nn.Module):
     """
@@ -223,20 +231,24 @@ class ContextEncoder(nn.Module):
     Scene context encoder -> produces tokens that are used for cross-attn in the decoder 
     Fuses all tokens w/ self-attn
     """
-    def __init__(self, D : int, box_pose_dim, N_boxes : int, map_size : int, n_obs_steps=2, 
-                 num_heads=4, map_n_channels=1, fusion_depth=2, patch_size=8, dropout=0.1):
+    def __init__(self, D : int, box_pose_dim, N_boxes : int, map_size : int, n_obs_steps=2,
+                 num_heads=4, static_map_n_channels=1, movable_map_n_channels=3,
+                 fusion_depth=2, patch_size=8, dropout=0.1):
         super().__init__()
-        self.D = D 
+        self.D = D
         # self.n_scene_tokens = 1 + n_movable
 
         # self.obstacle_encoder = ObstacleRayEncoder(D=D, dropout=dropout)
         # self.movable_encoder = MovableObjEncoder(D=D, dropout=dropout)
-
-        self.box_pos_encoder = BoxPoseMixerEncoder(box_pose_dim=box_pose_dim * n_obs_steps, D=D, N_boxes=N_boxes, dropout=dropout)
         # self.static_encoder = ObsEncoder(in_channels=map_n_channels, D=D)
         # self.movable_encoder = ObsEncoder(in_channels=map_n_channels, D=D)
-        self.static_encoder = PatchObsEncoder(in_channels=map_n_channels, D=D, map_size=map_size, patch_size=patch_size)
-        self.movable_encoder = PatchObsEncoder(in_channels=map_n_channels, D=D, map_size=map_size, patch_size=patch_size)
+
+        self.box_pos_encoder = BoxPoseMixerEncoder(box_pose_dim=box_pose_dim * n_obs_steps, D=D, N_boxes=N_boxes, dropout=dropout)
+        self.static_encoder = PatchObsEncoder(
+            in_channels=static_map_n_channels, D=D, map_size=map_size, patch_size=patch_size)
+        # 3-channel segmented movable map [robot, target_box, goal_slot] -> ResBlock CNN
+        self.movable_encoder = SegmentedMapEncoder(
+            in_channels=movable_map_n_channels, D=D, map_size=map_size)
 
         # # position emb: (x, y, one_hot_encoding for type) -> D
         # # ex:
@@ -314,6 +326,9 @@ class DiTBlock(nn.Module):
         self.temp_self_attn = nn.MultiheadAttention(D, num_heads, dropout, batch_first=True)
         self.temp_mod2 = ZeroScaleMod(D)
 
+        # # TEST: replace temporal self-attn with depthwise-on-T 1D conv (kernel=3, stride=1, padding=1 to preserve T)
+        # self.temp_conv = nn.Conv1d(D, D, kernel_size=3, stride=1, padding=1, padding_mode='replicate')
+
         # spatial self attn 
         self.spatial_norm = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)
         self.spatial_mod1 = ShiftScaleMod(D)
@@ -341,6 +356,12 @@ class DiTBlock(nn.Module):
             nn.Linear(mlp_hidden, D),
         )
 
+        # NEW: dedicated cross-attn for appr feature tokens ([box_rf, disp_vec_rf_unit]).
+        # Separate from scene cross-attn so the small num of tokens signal doesn't compete
+        # with a large number of movable map patch tokens for attention budget
+        self.norm_appr = nn.LayerNorm(D)
+        self.appr_cross_attn = nn.MultiheadAttention(D, num_heads, dropout, batch_first=True)
+
         self.reset_parameters()
 
         # cross-attention logging (off by default to avoid memory/compute cost)
@@ -360,7 +381,7 @@ class DiTBlock(nn.Module):
         self.ffn_mod1.reset_parameters()
         self.ffn_mod2.reset_parameters()
 
-    def forward(self, x, cross_c, y, spatial_mask=None, scene_kpm=None):
+    def forward(self, x, y, cross_c=None, spatial_mask=None, scene_kpm=None, appr_tokens=None):
         """
         x: (B, T, K, D) — robot and target object trajectory tokens -> takes in the full horizon (T_o + T_a)
         cross_c: (B, N_scene, D) — scene context
@@ -368,17 +389,18 @@ class DiTBlock(nn.Module):
         spatial_mask: used for phase A denoising process to mask the target object traj
                     tokens in x since its not supposed to have that info
         scene_kpm: (B, N_scene) bool, True=valid — padded-box slots in cross_c are masked out
+        appr_tokens: (B, N_appr, D) appr feature tokens (box_rf, disp_vec)
         """
         B, T, K, D = x.shape
 
-        # temporal self-attn
+        # temporal mixing w/ adaLN
         x = rearrange(x, "B T K D -> (B K) T D")
         y_t = y[:, None, :].expand(B, K, D).reshape(B * K, D)
         x2 = self.temp_mod1(self.temp_norm(x), y_t)
         x2 = self.temp_self_attn(x2, x2, x2)[0]
         x = self.temp_mod2(x2, y_t) + x
 
-        # spatial self-attn -> skip when K=1 since that's phase A, only the robot 
+        # spatial self-attn w/ adaLn -> skip when K=1 since that's phase A, only the robot 
         if K > 1:
             x = rearrange(x, "(B K) T D -> (B T) K D", B=B)
             y_s = y[:, None, :].expand(B, T, D).reshape(B * T, D)
@@ -396,19 +418,30 @@ class DiTBlock(nn.Module):
         x = self.ffn_mod2(x2, y_ffn) + x
 
         # cross-attention to scene
-        x_flat = rearrange(x, "B T K D -> B (T K) D")  # flatten to traj tokens for use in cross-attn
-        cross_kpm = ~scene_kpm if scene_kpm is not None else None  # True=ignore
-        attn_out, attn_w = self.cross_attn(
-            self.norm3(x_flat), cross_c, cross_c,
-            key_padding_mask=cross_kpm,
-            need_weights=self._log_attn,
-            average_attn_weights=False,
-        )
-        x_flat = x_flat + attn_out
-        if self._log_attn:
-            self._last_attn_weights = attn_w.detach()  # (B, H, T_q, N_scene)
-        x_flat = x_flat + self.mlp2(self.norm4(x_flat))
-        x = rearrange(x_flat, "B (T K) D -> B T K D", T=T, K=K)
+        if cross_c is not None: 
+            x_flat = rearrange(x, "B T K D -> B (T K) D")  # flatten to traj tokens for use in cross-attn
+            cross_kpm = ~scene_kpm if scene_kpm is not None else None  # True=ignore
+            attn_out, attn_w = self.cross_attn(
+                self.norm3(x_flat), cross_c, cross_c,
+                key_padding_mask=cross_kpm,
+                need_weights=self._log_attn,
+                average_attn_weights=False,
+            )
+            x_flat = x_flat + attn_out
+            if self._log_attn:
+                self._last_attn_weights = attn_w.detach()  # (B, H, T_q, N_scene)
+
+            # NEW: approach cross-attn -> own attention budget
+            # Runs after scene so trajectory tokens have absorbed scene context first,
+            # then refine with the precise numerical goal direction.
+            if appr_tokens is not None:
+                appr_out, _ = self.appr_cross_attn(
+                    self.norm_appr(x_flat), appr_tokens, appr_tokens,
+                    need_weights=False,
+                )
+                x_flat = x_flat + appr_out
+            x_flat = x_flat + self.mlp2(self.norm4(x_flat))
+            x = rearrange(x_flat, "B (T K) D -> B T K D", T=T, K=K)
 
         return x
 
@@ -465,7 +498,7 @@ class CausalTrajDecoder(nn.Module):
     """
     def __init__(self,
                  num_skills,
-                 K=2,  # just robot and target obj 
+                 K=2,  # just robot and target obj
                  D=256,
                  num_heads=6,
                  num_layers=4,
@@ -473,31 +506,43 @@ class CausalTrajDecoder(nn.Module):
                  n_future_steps=4,
                  robot_pose_dim=4,
                  box_pose_dim=2,
-                 goal_dim=2, 
+                 goal_dim=2,
                  N_boxes=5,
                  map_size=128,
-                 map_n_channels=1,
+                 static_map_n_channels=1,
+                 movable_map_n_channels=3,
+                 patch_size=8,
                  dropout=0.1,
                  encoder_dropout=0.1,
                  encoder_fusion_depth=2,
                  mlp_ratio=4.0,
+                 no_scene_encoder=False,
                  ):
         super().__init__()
 
         self.D = D
         self.K = K
         self.n_future_steps = n_future_steps
-        self.n_obs_steps = n_obs_steps 
+        self.n_obs_steps = n_obs_steps
         self.robot_pose_dim = robot_pose_dim
         self.box_pose_dim = box_pose_dim
         self.window_len = n_obs_steps + n_future_steps
+        self.no_scene_encoder = no_scene_encoder
 
         # scene encoder (NOTE: goal not included here, that goes to adaLN)
-        self.scene_encoder = ContextEncoder(
-            D=D, box_pose_dim=box_pose_dim, N_boxes=N_boxes, map_size=map_size, n_obs_steps=n_obs_steps,
-            num_heads=num_heads, map_n_channels=map_n_channels,
-            fusion_depth=encoder_fusion_depth, dropout=encoder_dropout
-        )
+        if not no_scene_encoder:
+            self.scene_encoder = ContextEncoder(
+                D=D, box_pose_dim=box_pose_dim, N_boxes=N_boxes, map_size=map_size, n_obs_steps=n_obs_steps,
+                num_heads=num_heads,
+                static_map_n_channels=static_map_n_channels,
+                movable_map_n_channels=movable_map_n_channels,
+                patch_size=patch_size,
+                fusion_depth=encoder_fusion_depth, dropout=encoder_dropout
+            )
+        else:
+            # 3-channel segmented movable map [robot, target_box, goal_slot]
+            self.movable_encoder = SegmentedMapEncoder(
+                in_channels=movable_map_n_channels, D=D, map_size=map_size)
 
         # proj for the robot poses
         self.robot_proj = nn.Sequential(
@@ -529,16 +574,53 @@ class CausalTrajDecoder(nn.Module):
         # adaLn global cond: skill + timestep + goal + target current pose
         self.skill_embed = nn.Embedding(num_skills, D)
         self.t_embedder = TimestepEmbedder(D)
-        self.goal_mlp = nn.Sequential(
-            nn.Linear(goal_dim, D),
-            nn.GELU(),
+        # self.goal_mlp = nn.Sequential(
+        #     nn.Linear(goal_dim, D),
+        #     nn.GELU(),
+        #     nn.Linear(D, D)
+        # )
+        # self.target_pose_mlp = nn.Sequential(
+        #     nn.Linear(box_pose_dim, D),
+        #     nn.GELU(),
+        #     nn.Linear(D, D)
+        # )
+        self.cond_fusion = nn.Sequential(
+            nn.Linear(3*D, D), 
+            nn.GELU(), 
             nn.Linear(D, D)
         )
-        self.target_pose_mlp = nn.Sequential(
-            nn.Linear(box_pose_dim, D),
+
+        # OLD: 5D geom_mlp (box_rf + disp_vec_rf_unit + dist) fed into adaLN cond_fusion
+        # self.geom_mlp = nn.Sequential(
+        #     nn.Linear(5, D),
+        #     nn.GELU(),
+        #     nn.Linear(D, D)
+        # )
+
+        # split appr feature into adaLN scalar (dist) + two cross-attn tokens
+        # cond_fusion stays 3*D -> D so adaLN inputs size is unchanged.
+        # the 2 spatial tokens (box position, push direction) go through the own cross attn
+        self.dist_mlp = nn.Sequential(
+            nn.Linear(1, D),
             nn.GELU(),
-            nn.Linear(D, D)
+            nn.Linear(D, D),
         )
+        self.box_token_proj = nn.Sequential(
+            nn.Linear(2, D),
+            nn.GELU(),
+            nn.Linear(D, D),
+        )
+        self.dir_token_proj = nn.Sequential(
+            nn.Linear(2, D),
+            nn.GELU(),
+            nn.Linear(D, D),
+        )
+        # # current robot pose at obs_step in WORLD frame: [x, y, sin(theta), cos(theta)]
+        # self.robot_pose_mlp = nn.Sequential(
+        #     nn.Linear(4, D),
+        #     nn.GELU(),
+        #     nn.Linear(D, D)
+        # )
 
         self.blocks = nn.ModuleList([
             DiTBlock(D, num_heads, dropout, mlp_ratio) for _ in range(num_layers)
@@ -547,14 +629,29 @@ class CausalTrajDecoder(nn.Module):
         self.phase_A_final_layer = FinalLayer(D, robot_pose_dim)
         self.phase_B_final_layer = FinalLayer(D, box_pose_dim)
 
-        # scene token group sizes for attention logging
-        n_patches = self.scene_encoder.static_encoder.pos_embed.shape[1]
-        self.scene_group_slices = {
-            'box_pose': slice(0, N_boxes),
-            'movable_patches': slice(N_boxes, N_boxes + n_patches),
-            'static_patches': slice(N_boxes + n_patches, N_boxes + 2 * n_patches),
-        }
-        self.n_map_patches_per_side = int(n_patches ** 0.5)
+        # scene token group sizes for attention logging.
+        # Both encoders produce (map_size/8)^2 tokens by design (movable=/8,
+        # static patch_size=8). Assert they match.
+        if not no_scene_encoder:
+            n_movable = self.scene_encoder.movable_encoder.pos_embed.shape[1]
+            n_static = self.scene_encoder.static_encoder.pos_embed.shape[1]
+            assert n_movable == n_static, (
+                f"movable ({n_movable}) and static ({n_static}) token counts diverged — "
+                f"check patch_size matches SegmentedMapEncoder's /8 downsampling."
+            )
+            n_patches = n_movable
+            self.scene_group_slices = {
+                'box_pose': slice(0, N_boxes),
+                'movable_patches': slice(N_boxes, N_boxes + n_patches),
+                'static_patches': slice(N_boxes + n_patches, N_boxes + 2 * n_patches),
+            }
+            self.n_map_patches_per_side = int(n_patches ** 0.5)
+        else:
+            n_patches = self.movable_encoder.pos_embed.shape[1]
+            self.scene_group_slices = {
+                'movable_patches': slice(0, n_patches),
+            }
+            self.n_map_patches_per_side = int(n_patches ** 0.5)
 
         self._init_weights()
 
@@ -589,27 +686,113 @@ class CausalTrajDecoder(nn.Module):
         mask = torch.zeros(self.K, self.K, dtype=torch.bool, device=device)
         mask[0, 1] = True
         return mask
+    
+    @staticmethod
+    def to_robot_frame(world_xy, robot_xy, robot_heading):
+        """
+        Converts world (x, y) into the robot frame.
+        Same rotation as the occupancy maps: rotate (world_xy - robot_xy)
+        by R(pi/2 - robot_heading).
 
-    def encoder_scene(self, other_box_poses, static_map, movable_map, box_mask): 
+        ! IMP: pass robot_xy / robot_heading at the current timestep (obs_step).
+
+        Returns same type/shape as world_xy.
         """
-        Encode once, share across both phase
+        if torch.is_tensor(world_xy):
+            delta = world_xy - robot_xy
+            theta = math.pi / 2.0 - robot_heading
+            cos_t = torch.cos(theta)
+            sin_t = torch.sin(theta)
+            dx = delta[..., 0]
+            dy = delta[..., 1]
+            x_rf = cos_t * dx - sin_t * dy
+            y_rf = sin_t * dx + cos_t * dy
+            return torch.stack([x_rf, y_rf], dim=-1)
+
+        delta_pos = world_xy - robot_xy
+        return R(np.pi / 2 - robot_heading) @ delta_pos
+
+    @staticmethod
+    def from_robot_frame(rf_xy, robot_xy, robot_heading):
         """
+        Inverse of to_robot_frame -> maps robot-frame (x, y) back to world
+        """
+        if torch.is_tensor(rf_xy):
+            theta = math.pi / 2.0 - robot_heading
+            cos_t = torch.cos(theta)
+            sin_t = torch.sin(theta)
+            xr = rf_xy[..., 0]
+            yr = rf_xy[..., 1]
+            # transpose of rot matrix
+            dx = cos_t * xr + sin_t * yr
+            dy = -sin_t * xr + cos_t * yr
+            return torch.stack([dx + robot_xy[..., 0], dy + robot_xy[..., 1]], dim=-1)
+
+        theta = np.pi / 2.0 - robot_heading
+        inv_rot = np.asarray([[np.cos(theta),  np.sin(theta)],
+                              [-np.sin(theta), np.cos(theta)]])
+        return inv_rot @ rf_xy + robot_xy
+
+    @staticmethod
+    def from_robot_frame_4d(rf_4d, robot_xy, robot_heading):
+        """
+        Inverse of the (x, y, sin, cos) rotation done in dataset / obs_builder.
+        Maps robot-frame 4D pose -> world frame.
+
+        Works on torch tensors and numpy arrays. rf_4d: (..., 4) [x, y, sin, cos].
+        """
+        xy_world = CausalTrajDecoder.from_robot_frame(
+            rf_4d[..., :2], robot_xy, robot_heading)
+
+        if torch.is_tensor(rf_4d):
+            sin_obs = torch.sin(robot_heading)
+            cos_obs = torch.cos(robot_heading)
+            sin_rf = rf_4d[..., 2]
+            cos_rf = rf_4d[..., 3]
+            sin_world = sin_rf * sin_obs - cos_rf * cos_obs
+            cos_world = sin_rf * cos_obs + cos_rf * sin_obs
+            return torch.stack([xy_world[..., 0], xy_world[..., 1], sin_world, cos_world], dim=-1)
+
+        sin_obs = np.sin(robot_heading)
+        cos_obs = np.cos(robot_heading)
+        sin_rf = rf_4d[..., 2]
+        cos_rf = rf_4d[..., 3]
+        sin_world = sin_rf * sin_obs - cos_rf * cos_obs
+        cos_world = sin_rf * cos_obs + cos_rf * sin_obs
+        return np.stack([xy_world[..., 0], xy_world[..., 1], sin_world, cos_world], axis=-1)
+    
+    def encoder_scene(self, other_box_poses, static_map, movable_map, box_mask):
+        """
+        Encode once, share across both phase.
+        When no_scene_encoder=True, only the movable occupancy map is encoded
+        """
+        if self.no_scene_encoder:
+            scene_tokens = self.movable_encoder(movable_map)
+            scene_kpm = torch.ones(
+                scene_tokens.shape[:2], dtype=torch.bool, device=scene_tokens.device
+            )
+            return scene_tokens, scene_kpm
+
         return self.scene_encoder(other_box_poses, static_map, movable_map, box_mask)
 
-    def forward_phase(self, active_window, diffusion_t, skill_token, goal_pose,
-                      target_pose, scene_tokens, scene_kpm, phase : str, robot_window=None):
+    def forward_phase(self, active_window, diffusion_t, skill_token, goal_pos,
+                      target_pose, robot_pose, scene_tokens, scene_kpm, phase : str, robot_window=None):
         """
-        this is a single phase of the diffusion process 
+        this is a single phase of the diffusion process
 
         args:
+            - target_pose: (B, box_pose_dim) -> WORLD-frame target box pose at obs_step
+            - robot_pose: (B, 3) -> WORLD-frame robot pose (x, y, theta) at obs_step,
+                                    used to rotate world-frame goal/target into the robot frame
             - active_window: (B, T, pose_dim) -> [clean hist + noisy future traj] for robot OR object
-                - NOTE: pose_dim varies here 
-            - goal_pose: (B, goal_dim) goal from the GTSP planner for the skill -> both robot and target object share this in common
+                - NOTE: pose_dim varies here. xy is in obs-step robot frame.
+            - goal_pos: (B, goal_dim) -> WORLD-frame goal from the GTSP planner for the skill
+                                          (both robot and target object share this in common)
             - scene_tokens: (B, N_scene, D) -> same for both phases
             - phase: "A" for robot and "B" for object
             - robot_window: (B, T, pose_dim) -> FOR PHASE B ONLY, this is the denoised robot full window (w/ past history)
 
-        return: (B, T, pose_dim) noise pred for full window -> caller slices n_obs_steps for future portion 
+        return: (B, T, pose_dim) noise pred for full window -> caller slices n_obs_steps for future portion
         """
         device = active_window.device
 
@@ -647,13 +830,48 @@ class CausalTrajDecoder(nn.Module):
         #     # ! should be fine in this case since objs in scene should remain static 
         #     cross_scene = torch.cat([scene_tokens, robot_tokens], dim=1)  # (B, T + N_scene, D)
 
-        # adaLn global cond
-        y = (self.skill_embed(skill_token) + self.t_embedder(diffusion_t)
-             + self.goal_mlp(goal_pose) + self.target_pose_mlp(target_pose))
+        box_rf = self.to_robot_frame(target_pose[..., :2], robot_pose[..., :2], robot_pose[..., 2])
+        # goal_pos_rf = self.to_robot_frame(goal_pos, robot_pose[..., :2], robot_pose[..., 2])
+        disp_vec = goal_pos - target_pose[..., :2]  # ! keeping this in the world frame for now since mode 2 push is horizontal/vertical w.r.t world
+        # dist = disp_vec.norm(dim=-1, keepdim=True)
+        disp_vec_rf = self.to_robot_frame(disp_vec, torch.zeros_like(disp_vec), robot_pose[..., 2])
+        dist = disp_vec_rf.norm(dim=-1, keepdim=True) + 1e-7  # in case its small
+        disp_vec_rf_unit = disp_vec_rf / dist
+        # print(f"Skill token is {skill_token}")
+        # print(f"Disp vec: {disp_vec_rf}")
+        # print(f"dist: {dist}")
+        # OLD: appr_feat = torch.cat([box_rf, disp_vec_rf_unit, dist], dim=-1)
+
+        # build 2 tokens for approaching the box feature
+        # Token 0 = box position (where the box is, robot frame)
+        # Token 1 = push direction (where the box is going, robot frame, unit vector)
+        # dist stays in adaLN cuz it's a scalar so no spatial components to attend to 
+        box_tok = self.box_token_proj(box_rf).unsqueeze(1)
+        dir_tok = self.dir_token_proj(disp_vec_rf_unit).unsqueeze(1)
+        appr_tok = torch.cat([box_tok, dir_tok], dim=1)  # (B, 2, D)
+
+        # robot_pose_4d = torch.stack([
+        #     robot_pose[..., 0],
+        #     robot_pose[..., 1],
+        #     torch.sin(robot_pose[..., 2]),
+        #     torch.cos(robot_pose[..., 2]),
+        # ], dim=-1)
+
+        # OLD: adaLn global cond -> 5D geom_mlp(appr_feat)
+        # y = self.cond_fusion(
+        #     torch.cat([self.skill_embed(skill_token), self.t_embedder(diffusion_t), self.geom_mlp(appr_feat)], dim=-1)
+        #     # + self.goal_mlp(goal_pose_rf) + self.target_pose_mlp(box_rf)
+        # )
+
+        # adaLN cond is now skill + t + dist
+        y = self.cond_fusion(
+            torch.cat([self.skill_embed(skill_token), self.t_embedder(diffusion_t), self.dist_mlp(dist)], dim=-1)
+        )
 
         spatial_mask = self._spatial_mask(phase=phase, device=device)
         for block in self.blocks:
-            x = block(x, cross_scene, y, spatial_mask=spatial_mask, scene_kpm=scene_kpm)
+            x = block(x, y, cross_c=cross_scene, spatial_mask=spatial_mask, scene_kpm=scene_kpm,
+                      appr_tokens=appr_tok)
 
         # extract obj or robot output 
         active_k = 0 if phase == "A" else 1
@@ -667,15 +885,19 @@ class CausalTrajDecoder(nn.Module):
         return out 
 
     def forward(self, robot_window, obj_window, diffusion_t,
-                skill_token, goal_pose, target_pose, other_box_poses,
+                skill_token, goal_pose, target_pose, robot_pose, other_box_poses,
                 static_map, movable_map, box_mask, robot_window_for_phase_b=None):
         """
         ! NOTE: use for training only
         Models P(robot) and P(object | robot).
-        robot_window: (B, To + Ta, pose_dim) -> [clean history + noisy future at timestep t]
-        obj_window: (B, To + Ta, pose_dim) -> [clean history + noisy future at timestep t]
-        target_pose: (B, box_pose_dim) -> target box pose at obs_step (adaLN cond)
-        robot_window_for_phase_b: (B, To + Ta, pose_dim) -> robot noised to the next (more denoised) timestep.
+        robot_window: (B, To + Ta, robot_pose_dim) -> [clean history + noisy future at timestep t],
+                       xy in obs-step robot frame
+        obj_window: (B, To + Ta, box_pose_dim) -> [clean history + noisy future at timestep t],
+                       xy in obs-step robot frame
+        goal_pose: (B, goal_dim) -> WORLD-frame goal at obs_step
+        target_pose: (B, box_pose_dim) -> WORLD-frame target box pose at obs_step (adaLN cond)
+        robot_pose: (B, 3) -> WORLD-frame robot pose at obs_step, anchors the local robot frame
+        robot_window_for_phase_b: (B, To + Ta, robot_pose_dim) -> robot noised to the next (more denoised) timestep.
         """
         B, T = robot_window.shape[:2]
 
@@ -683,7 +905,7 @@ class CausalTrajDecoder(nn.Module):
 
         robot_eps = self.forward_phase(
             robot_window, diffusion_t, skill_token, goal_pose,
-            target_pose, scene_tokens, scene_kpm, phase="A"
+            target_pose, robot_pose, scene_tokens, scene_kpm, phase="A"
         )
 
         # skip phase B for non pushBoxToGoal -> object is stationary
@@ -691,9 +913,11 @@ class CausalTrajDecoder(nn.Module):
         pb_mask = skill_token == 1  # samples that need phase B
         if pb_mask.any():
             idx = pb_mask.nonzero(as_tuple=True)[0]
+            scene_tokens_b = None if scene_tokens is None else scene_tokens[idx]
+            scene_kpm_b = None if scene_kpm is None else scene_kpm[idx]
             object_eps[idx] = self.forward_phase(
                 obj_window[idx], diffusion_t[idx], skill_token[idx], goal_pose[idx],
-                target_pose[idx], scene_tokens[idx], scene_kpm[idx], phase="B",
+                target_pose[idx], robot_pose[idx], scene_tokens_b, scene_kpm_b, phase="B",
                 robot_window=robot_window_for_phase_b[idx]
             ).to(object_eps.dtype)
 
@@ -721,6 +945,8 @@ def log_cross_attention(model, writer, epoch: int):
         aw0 = last_aw[0].float().mean(dim=(0, 1))  # (N_scene,)
         for tag, key in [("attn/spatial/movable", 'movable_patches'),
                          ("attn/spatial/static", 'static_patches')]:
+            if key not in group_slices:
+                continue
             hm = aw0[group_slices[key]].reshape(patch_side, patch_side).cpu().numpy()
             fig, ax = plt.subplots(figsize=(4, 4))
             ax.imshow(hm, cmap='viridis')

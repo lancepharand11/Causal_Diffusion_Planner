@@ -55,7 +55,7 @@ def asymmetric_placement_cost(target_endpoint, goal, d_hat, alpha, r_g):
     """
     e = target_endpoint - goal 
     e_norm = torch.norm(e, dim=-1)
-    phi = near_goal_slot(e_norm, r_g)  # (B, )
+    phi = near_goal_slot(e_norm.detach(), r_g)  # (B, )
 
     e_par = (e * d_hat).sum(dim=-1)  # (B, )
     e_perp_sq = (torch.pow(e_norm, 2) - torch.pow(e_par, 2)).clamp(min=0.0)
@@ -79,12 +79,13 @@ def terminal_stopping_cost(target_traj : torch.Tensor, goal, d_hat : torch.Tenso
     """
     e = target_traj[:, -1, :] - goal
     e_norm = torch.norm(e, dim=-1)
-    phi = near_goal_slot(e_norm, r_g)  # (B,)
+    phi = near_goal_slot(e_norm.detach(), r_g)  # (B,)
 
     v_term_est = target_traj[:, -1, :] - target_traj[:, -2, :]
     fwd_v_est = ((v_term_est * d_hat).sum(dim=-1)).clamp(min=0.0)
     return phi * torch.pow(fwd_v_est, 2)
 
+# ! not using this for now 
 def clearance_cost(target_traj, sdf_field, d_margin, world_to_grid_scale, world_to_grid_offset):
     """
     SDF based prox penalty for non-target obstacles 
@@ -129,27 +130,27 @@ def clearance_cost(target_traj, sdf_field, d_margin, world_to_grid_scale, world_
 #         - goal_
 #     """
 
-def route_cost(target_traj, ref_path):
-    """
-    Long-range quadratic deviation from SPFA reference path.
-    Provides gradient at every waypoint -> should be more usefully in the interleave sampling model
+# def route_cost(target_traj, ref_path):
+#     """
+#     Long-range quadratic deviation from SPFA reference path.
+#     Provides gradient at every waypoint -> should be more usefully in the interleave sampling model
 
-    args:
-        - target_traj: (B, Tp, 2) predicted object traj in world coords
-        - ref_path: (B, Tp, 2) SPFA reference path, resampled by arc length
-                    to match the trajectory horizon. Detached.
+#     args:
+#         - target_traj: (B, Tp, 2) predicted object traj in world coords
+#         - ref_path: (B, Tp, 2) SPFA reference path, resampled by arc length
+#                     to match the trajectory horizon. Detached.
 
-    returns: (B,) per-sample cost
-    """
-    # exclude last timestep
-    diff = target_traj[:, :-1, :] - ref_path[:, :-1, :].detach()
-    return (diff.pow(2).sum(dim=-1)).mean(dim=-1)  # (B,)
+#     returns: (B,) per-sample cost
+#     """
+#     # exclude last timestep
+#     diff = target_traj[:, :-1, :] - ref_path[:, :-1, :].detach()
+#     return (diff.pow(2).sum(dim=-1)).mean(dim=-1)  # (B,)
 
 
 def guidance_cost(target_traj_unnorm,
                   goal_unnorm,
                   target_current_unnorm,
-                  alpha: float = 3.0,
+                  alpha: float = 7.0,
                   beta: float = 1.0,
                   gamma: float = 0.5,
                   delta: float = 0.1,
@@ -159,6 +160,7 @@ def guidance_cost(target_traj_unnorm,
                   world_to_grid_scale: float = 1.0,
                   world_to_grid_offset: Optional[torch.Tensor] = None,
                   ref_path: Optional[torch.Tensor] = None,
+                  d_hat_override: Optional[torch.Tensor] = None,
                   ) -> torch.Tensor:
     """
     Full guidance cost (mean over batch).
@@ -176,9 +178,15 @@ def guidance_cost(target_traj_unnorm,
         d_margin: clearance margin (meters)
         world_to_grid_scale: pixels per meter
         world_to_grid_offset: (B, 2) for SDF lookup coordinate conversion
+        d_hat_override: (B, 2) optional pre-computed push direction
+            ! IMP: use this 
     returns: scalar (mean over batch)
     """
-    d_hat = push_direction(target_current_unnorm, target_traj_unnorm[:, 0])
+    # prefer caller-provided d_hat -> should be fixed by the user 
+    if d_hat_override is not None:
+        d_hat = d_hat_override
+    else:
+        d_hat = push_direction(target_current_unnorm, target_traj_unnorm[:, 0])
 
     # Placement cost
     total = asymmetric_placement_cost(target_traj_unnorm[:, -1], goal_unnorm, d_hat, alpha, r_g) 
@@ -194,7 +202,7 @@ def guidance_cost(target_traj_unnorm,
             world_to_grid_scale, world_to_grid_offset
         )
     
-    if ref_path is not None: 
-        total = total + delta * route_cost(target_traj_unnorm, ref_path)
+    # if ref_path is not None: 
+    #     total = total + delta * route_cost(target_traj_unnorm, ref_path)
 
     return total.sum()

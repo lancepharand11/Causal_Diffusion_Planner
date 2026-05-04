@@ -1,4 +1,4 @@
-# ! NOTE: this is used for training the diffusion policy only, does not include all dependencies for benchnpin
+# ! NOTE: this is used for training the diffusion planner only, does not include all dependencies for benchnpin
 # ! This includes everything needed for robomimic as well
 # benchnpin.egg==info
 diffusers
@@ -23,3 +23,4 @@ imageio-ffmpeg
 shapely
 networkx
 matplotlib
+pygame

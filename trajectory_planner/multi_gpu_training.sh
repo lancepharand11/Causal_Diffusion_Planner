@@ -1,6 +1,6 @@
 #!/bin/bash
 # For training on the killarney cluster
-#SBATCH --job-name=temporal_diffusion_policy  
+#SBATCH --job-name=causal_diffusion_planner
 #SBATCH --nodes=1
 #SBATCH --tasks-per-node=2
 #SBATCH --gres=gpu:2
@@ -47,7 +47,7 @@ pip install --no-index -r trajectory_planner/requirements.txt
 # pip install --no-index --force-reinstall "setuptools<82"
 
 # transfer data to the compute node's local storage, recommended from alliance docs
-DATA_SRC="/home/lancep11/projects/aip-sl2smith/lancep11/Causal_Diffusion_Planner/data/training_episodes/combined_120_418_422.zarr"
+DATA_SRC="/home/lancep11/projects/aip-sl2smith/lancep11/Causal_Diffusion_Planner/data/training_episodes/combined_mark_390_418_427.zarr"
 DATA_DST="$SLURM_TMPDIR/replay.zarr"
 rsync -a "$DATA_SRC/" "$DATA_DST/"
 EOF

@@ -9,23 +9,30 @@ from einops import rearrange
 
 class ObsBuilder:
     """
-    For inference time, builds observation dict for diffusion policies 
-    Also builds robot-centric local occupancy maps from the env's pymunk space.
+    Used for inference time to build the observation dict
 
-    Output dict: (all with batch dim 1 -> ! unnormalized):
-        robot_history: (1, To, 4) where [x, y, sin(theta), cos(theta)]
-        target_history: (1, To, 2) [x, y]
-        goal_pose: (1, 2) [x, y]
-        movable_positions: (1, K, To, 2) [x, y] K nearest non-target boxes over past obs steps 
+    ! Frame convention:
+      robot_history / target_history / movable_positions are expressed in the obs-step robot frame (rotated by R(pi/2 - heading) 
+      goal_pose / target_pose / robot_pose stay in the WORLD frame 
+
+    Movable map: 3-channel segmented map [robot, target_box, goal_slot] 
+        - Can also fall back to the 1-channel binary map (robot + unplaced boxes union)
+
+    ! all unnormalized
+    Output dict: (batch dim is 1)
+        robot_history: (1, To, 4) [x, y, sin(theta), cos(theta)] in obs-step robot frame
+        target_history: (1, To, 2) [x, y] in obs-step robot frame
+        goal_pose: (1, 2) [x, y] in WORLD frame
+        movable_positions: (1, K, To, 2) [x, y] in obs-step robot frame, K nearest non-target boxes
         static_map: (1, 1, H, W) binary occ
-        movable_map: (1, 1, H, W) binary occ
+        movable_map: (1, C, H, W) -> C=3 segmented if goal_half_extent set, else C=1 binary
         box_mask: (1, K) bool. tells which boxes in movable positions is real
         skill_token: (1,) long
-        goal_unnorm: (1, 2) for guidance cost
-        target_current_unnorm: (1, 2) for guidance cost
+        target_pose: (1, 2) WORLD-frame target box xy at obs_step
+        robot_pose: (1, 3) WORLD-frame robot pose [x, y, theta] at obs_step
     """
     def __init__(self, occ_size, local_map_width, k_nearest, n_obs_steps,
-                 dilate_static=False, robot_radius=None):
+                 dilate_static=False, robot_radius=None, goal_half_extent=None):
         """
         args:
             - local_map_width: meters covered by the occ map
@@ -33,6 +40,9 @@ class ObsBuilder:
             - n_obs_steps: number of observation steps in history
             - dilate_static: dilate static obstacles by robot radius for c-space
             - robot_radius: robot radius in meters (for dilation kernel)
+            - goal_half_extent: meters. half-side of the goal slot rendered into ch2
+              of the segmented movable map. Required for the 3-channel map the new
+              model expects
         """
         self.occ_size = occ_size
         self.local_map_width = local_map_width
@@ -40,6 +50,7 @@ class ObsBuilder:
         self.k_nearest = k_nearest
         self.n_obs_steps = n_obs_steps
         self.dilate_static = dilate_static
+        self.goal_half_extent = float(goal_half_extent) if goal_half_extent is not None else None
 
         # dilation kernel for c-space inflation of static obstacles 
         if dilate_static and robot_radius is not None:
@@ -81,6 +92,45 @@ class ObsBuilder:
             self._movable_hist.append(np.array(movable_positions, dtype=np.float32))
         else:
             self._movable_hist.append(np.zeros((K, 2), dtype=np.float32))
+
+    @staticmethod
+    def _rotate_xy_to_robot_frame(xy_world, robot_xy, robot_heading):
+        """
+        (..., 2) world xy -> obs-step robot frame.
+        Same rotation as the occ maps and Dataset._to_robot_frame_xy:
+        rotate (xy - robot_xy) by R(pi/2 - heading).
+        """
+        sin_h = math.sin(robot_heading)
+        cos_h = math.cos(robot_heading)
+        xy_world = np.asarray(xy_world, dtype=np.float32)
+        robot_xy = np.asarray(robot_xy, dtype=np.float32)
+        dx = xy_world[..., 0] - robot_xy[0]
+        dy = xy_world[..., 1] - robot_xy[1]
+        # phi = pi/2 - heading -> cos(phi) = sin_h, sin(phi) = cos_h
+        x_rf = sin_h * dx - cos_h * dy
+        y_rf = cos_h * dx + sin_h * dy
+        return np.stack([x_rf, y_rf], axis=-1).astype(np.float32)
+
+    @staticmethod
+    def _rotate_robot_4d_to_robot_frame(robot_4d, robot_xy_obs, robot_heading_obs):
+        """
+        world [x, y, sin(theta), cos(theta)] -> obs-step robot frame.
+
+        Deriv of math below: 
+            theta_rf = theta_world + (pi/2 - theta_obs) = (theta_world - theta_obs) + pi/2
+            using sin(x + pi/2) = cos(x), cos(x + pi/2) = -sin(x), and the trig difference identities:
+                sin(theta_rf) = cos(theta_world - theta_obs) = sin_old*sin_obs + cos_old*cos_obs
+                cos(theta_rf) = -sin(theta_world - theta_obs) = cos_old*sin_obs - sin_old*cos_obs
+        """
+        sin_obs = math.sin(robot_heading_obs)
+        cos_obs = math.cos(robot_heading_obs)
+        robot_4d = np.asarray(robot_4d, dtype=np.float32)
+        xy_rf = ObsBuilder._rotate_xy_to_robot_frame(robot_4d[..., :2], robot_xy_obs, robot_heading_obs)
+        sin_old = robot_4d[..., 2]
+        cos_old = robot_4d[..., 3]
+        sin_new = sin_old * sin_obs + cos_old * cos_obs
+        cos_new = cos_old * sin_obs - sin_old * cos_obs
+        return np.stack([xy_rf[..., 0], xy_rf[..., 1], sin_new, cos_new], axis=-1).astype(np.float32)
 
     def _get_occ_surf(self):
         """Lazy-init a reusable pygame surface for occ rasterization"""
@@ -151,7 +201,7 @@ class ObsBuilder:
 
     def build_movable_map(self, space, robot_body, unplaced_box_shapes):
         """
-        Robot-centric binary occ: unplaced boxes + robot.
+        Robot-centric binary occ: unplaced boxes + robot. Legacy 1-channel path.
         """
         rx, ry = robot_body.position
         ra = robot_body.angle
@@ -163,10 +213,67 @@ class ObsBuilder:
 
         return np.maximum(robot_grid, box_grid)
 
+    def _rasterize_world_polygon(self, world_verts, robot_x, robot_y, robot_angle):
+        """
+        Rasterize a single world-frame polygon (iterable of (x, y)) into a
+        robot-centric binary (occ_size, occ_size) uint8 grid.
+        """
+        surf = self._get_occ_surf()
+        surf.fill((0, 0, 0))
+        px = [self._world_to_local_px(v[0], v[1], robot_x, robot_y, robot_angle)
+              for v in world_verts]
+        if len(px) >= 3:
+            pygame.draw.polygon(surf, (255, 255, 255), px)
+        arr = pygame.surfarray.array3d(surf)
+        return (arr[:, :, 0].T > 0).astype(np.uint8)
+
+    def build_segmented_movable_map(self, space, robot_body, target_box_shape, goal_pos):
+        """
+        3-channel robot-centric segmented map
+            ch0: robot footprint
+            ch1: target box footprint (only the active target, not other unplaced boxes)
+            ch2: goal slot
+
+        returns: (3, H, W) uint8
+        """
+        if self.goal_half_extent is None:
+            raise RuntimeError(
+                "ObsBuilder.goal_half_extent must be set in __init__ to build the "
+                "3-channel segmented map. Pass goal_half_extent=box_length/2.")
+        if target_box_shape is None:
+            raise RuntimeError(
+                "build_segmented_movable_map requires target_box_shape (the pymunk "
+                "Poly of the box currently being navigated/pushed).")
+
+        rx, ry = robot_body.position
+        ra = robot_body.angle
+
+        # ch0: robot -> same convention as build_movable_map's robot grid
+        robot_shapes = [s for s in space.shapes
+                        if isinstance(s, pymunk.Poly) and s.body == robot_body]
+        ch_robot = self._rasterize_shapes(robot_shapes, rx, ry, ra)
+
+        # ch1: target box only
+        ch_target = self._rasterize_shapes([target_box_shape], rx, ry, ra)
+
+        # ch2: goal slot
+        g = self.goal_half_extent
+        gx, gy = float(goal_pos[0]), float(goal_pos[1])
+        goal_verts_world = [
+            (gx - g, gy - g),
+            (gx + g, gy - g),
+            (gx + g, gy + g),
+            (gx - g, gy + g),
+        ]
+        ch_goal = self._rasterize_world_polygon(goal_verts_world, rx, ry, ra)
+
+        return np.stack([ch_robot, ch_target, ch_goal], axis=0)
+
     def build(self, space, robot_body,
               placed_box_shapes, unplaced_box_shapes,
               goal_pos, skill_token_int,
               wall_collision_type,
+              target_box_shape=None,
               box_mask=None,
               device=None):
         """
@@ -180,37 +287,65 @@ class ObsBuilder:
             goal_pos: (2,)
             skill_token_int: int (0=NavigateTo, 1=PushBoxToGoal)
             wall_collision_type: int collision type for walls/static obstacles
+            target_box_shape: pymunk.Poly of the active target box. Required for the
+                              3-channel segmented movable map (ch1 = target only).
             box_mask: (K,) bool, True if slot is valid. If None, all False
-    
+
         returns: dict of tensors, all with batch dim 1, unnormalized
         """
         To = self.n_obs_steps
         K = self.k_nearest
+        dev = device if device is not None else torch.device("cpu")
 
-        # pad if not enough steps (repeat first observation)
+        # pad if not enough steps (just repeat first obs)
         while len(self._robot_hist) < To:
             self._robot_hist.appendleft(self._robot_hist[0].copy())
             self._target_hist.appendleft(self._target_hist[0].copy())
             self._movable_hist.appendleft(self._movable_hist[0].copy())
 
-        robot_hist = np.stack(list(self._robot_hist), axis=0)  # (To, 4)
-        target_hist = np.stack(list(self._target_hist), axis=0)  # (To, 2)
+        robot_hist_world = np.stack(list(self._robot_hist), axis=0)
+        target_hist_world = np.stack(list(self._target_hist), axis=0)
 
-        movable_stacked = np.stack(list(self._movable_hist), axis=0)  # (To, K, 2)
-        movable_pos = rearrange(movable_stacked, "To K P -> K To P")
+        movable_stacked = np.stack(list(self._movable_hist), axis=0)
+        movable_pos_world = rearrange(movable_stacked, "To K P -> K To P")
 
         static_map = self.build_static_map(space, robot_body, placed_box_shapes, wall_collision_type)
-        movable_map = self.build_movable_map(space, robot_body, unplaced_box_shapes)
+
+        # 3-channel segmented map [robot, target_box, goal_slot] 
+        if target_box_shape is not None and self.goal_half_extent is not None:
+            movable_map = self.build_segmented_movable_map(space, robot_body, target_box_shape, goal_pos)  # (3, H, W)
+        else:
+            movable_map = self.build_movable_map(space, robot_body, unplaced_box_shapes)  # (H, W)
 
         if box_mask is None:
-            box_mask_arr = np.zeros(K, dtype=bool)
+            box_mask_arr = np.zeros(K, dtype=bool)  # assumes all boxes not real 
         else:
             box_mask_arr = np.array(box_mask, dtype=bool)
 
         goal_pos_arr = np.array(goal_pos, dtype=np.float32)
-        target_current = target_hist[-1].copy()  # (2,)
 
-        dev = device if device is not None else torch.device("cpu")
+        # obs-step robot pose -> anchors local frame
+        obs_robot_4d = robot_hist_world[-1]
+        obs_robot_xy = obs_robot_4d[:2].astype(np.float32)
+        obs_robot_theta = float(math.atan2(obs_robot_4d[2], obs_robot_4d[3]))
+        robot_pose_world = np.array([obs_robot_xy[0], obs_robot_xy[1], obs_robot_theta], dtype=np.float32)
+
+        # rotate histories into the obs-step robot frame
+        robot_hist = self._rotate_robot_4d_to_robot_frame(
+            robot_hist_world, obs_robot_xy, obs_robot_theta)  # (To, 4)
+        target_hist = self._rotate_xy_to_robot_frame(
+            target_hist_world, obs_robot_xy, obs_robot_theta)  # (To, 2)
+        movable_pos = self._rotate_xy_to_robot_frame(
+            movable_pos_world, obs_robot_xy, obs_robot_theta)  # (K, To, 2)
+
+        target_current_world = target_hist_world[-1].astype(np.float32)
+
+        # movable_map is (3, H, W) in segmented mode or (H, W) in legacy mode.
+        # Add batch dim; only add channel dim for the legacy 2D path.
+        movable_map_t = torch.from_numpy(movable_map).float().to(dev)
+        if movable_map_t.ndim == 2:
+            movable_map_t = movable_map_t.unsqueeze(0)  # (1, H, W)
+        movable_map_t = movable_map_t.unsqueeze(0)  # (1, C, H, W)
 
         obs = {
             'robot_history': torch.from_numpy(robot_hist).unsqueeze(0).to(dev),
@@ -218,11 +353,11 @@ class ObsBuilder:
             'goal_pose': torch.from_numpy(goal_pos_arr).unsqueeze(0).to(dev),
             'movable_positions': torch.from_numpy(movable_pos).unsqueeze(0).float().to(dev),
             'static_map': torch.from_numpy(static_map).float().unsqueeze(0).unsqueeze(0).to(dev),
-            'movable_map': torch.from_numpy(movable_map).float().unsqueeze(0).unsqueeze(0).to(dev),
+            'movable_map': movable_map_t,
             'box_mask': torch.from_numpy(box_mask_arr).unsqueeze(0).to(dev),
             'skill_token': torch.tensor([skill_token_int], dtype=torch.long, device=dev),
-            'goal_unnorm': torch.from_numpy(goal_pos_arr.copy()).unsqueeze(0).float().to(dev),
-            'target_current_unnorm': torch.from_numpy(target_current).unsqueeze(0).float().to(dev),
+            'target_pose': torch.from_numpy(target_current_world).unsqueeze(0).to(dev),
+            'robot_pose': torch.from_numpy(robot_pose_world).unsqueeze(0).to(dev),
         }
 
         return obs
