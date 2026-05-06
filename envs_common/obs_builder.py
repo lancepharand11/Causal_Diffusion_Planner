@@ -54,6 +54,7 @@ class ObsBuilder:
         # history buffers
         self._robot_hist = deque(maxlen=n_obs_steps)  # (4,) per step
         self._target_hist = deque(maxlen=n_obs_steps)  # (2,) per step
+        self._img_hist = deque(maxlen=n_obs_steps)  # (H, W, 3) per step, if using RGB history
         self._movable_hist = deque(maxlen=n_obs_steps)  # (K, 2) per step
 
         # reusable pygame surface for rasterization
@@ -63,8 +64,9 @@ class ObsBuilder:
         self._robot_hist.clear()
         self._target_hist.clear()
         self._movable_hist.clear()
+        self._img_hist.clear()
 
-    def append_to_buffer(self, robot_pose_4d, target_pos_2d, movable_positions=None):
+    def append_to_buffer(self, robot_pose_4d, target_pos_2d, movable_positions=None, rgb_image=None):
         """
         Adds an observation step into buffers
 
@@ -72,6 +74,7 @@ class ObsBuilder:
             - robot_pose_4d: (4,)
             - target_pos_2d: (2,)
             - movable_positions: (K, 2) [x, y] of K nearest non-target boxes, or None
+            - rgb_image: (H, W, 3) RGB image for the current step, or None
         """
         self._robot_hist.append(np.array(robot_pose_4d, dtype=np.float32))
         self._target_hist.append(np.array(target_pos_2d, dtype=np.float32))
@@ -81,6 +84,8 @@ class ObsBuilder:
             self._movable_hist.append(np.array(movable_positions, dtype=np.float32))
         else:
             self._movable_hist.append(np.zeros((K, 2), dtype=np.float32))
+        if rgb_image is not None:
+            self._img_hist.append(np.array(rgb_image, dtype=np.float32))
 
     def _get_occ_surf(self):
         """Lazy-init a reusable pygame surface for occ rasterization"""
@@ -199,6 +204,16 @@ class ObsBuilder:
         movable_stacked = np.stack(list(self._movable_hist), axis=0)  # (To, K, 2)
         movable_pos = rearrange(movable_stacked, "To K P -> K To P")
 
+        # image history (only present when explicitly captured, e.g. Diffusion Policy)
+        img_tensor = None
+        if len(self._img_hist) > 0:
+            while len(self._img_hist) < To:
+                self._img_hist.appendleft(self._img_hist[0].copy())
+            img_stack = np.stack(list(self._img_hist), axis=0)  # (To, H, W, C)
+            img_tensor = torch.from_numpy(
+                rearrange(img_stack.astype(np.float32) / 255.0, "t h w c -> t c h w")
+            ).unsqueeze(0).to(dev)  # (1, To, C, H, W)
+
         static_map = self.build_static_map(space, robot_body, placed_box_shapes, wall_collision_type)
         movable_map = self.build_movable_map(space, robot_body, unplaced_box_shapes)
 
@@ -224,5 +239,7 @@ class ObsBuilder:
             'goal_unnorm': torch.from_numpy(goal_pos_arr.copy()).unsqueeze(0).float().to(dev),
             'target_current_unnorm': torch.from_numpy(target_current).unsqueeze(0).float().to(dev),
         }
+        if img_tensor is not None:
+            obs['image'] = img_tensor  # (1, To, C, H, W)
 
         return obs
