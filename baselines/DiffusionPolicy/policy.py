@@ -359,8 +359,7 @@ class DiffusionUnetImagePolicy(BasePolicy):
                             use_ema: bool = True,
                             generator=None,
                             # guidance params
-                            goal_unnorm: torch.Tensor = None,
-                            target_current_unnorm: torch.Tensor = None,
+                            apply_guidance: bool = False,
                             image = None
                             ):
         robot_xy = robot_history_norm[:, 0, :2]

@@ -79,6 +79,7 @@ occ:
 # Skill auto-labeling
 skills:
   disengage_radius: 0.2  # meters — robot-to-box distance to switch PushBoxToGoal -> NavigateTo
+  skill_switch_threshold: 0.2  # ! m -> for inference time, if robot is within this dist to target box, switch skill to PushBoxToGoal 
 
 # Frames to keep recording after all boxes placed (captures reverse manoeuvre)
 buffer_frames_after_done: 40

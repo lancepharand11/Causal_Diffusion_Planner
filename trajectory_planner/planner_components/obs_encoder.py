@@ -6,6 +6,71 @@ from einops import rearrange
 import numpy as np
 
 
+class ResBlock(nn.Module):
+    """
+    Residual conv block
+        - Final norm gamma is zero-init so the block starts as identity -> should be more stable i think 
+        - GroupNorm should be better here for the 3 channel segmented movable_map -> avoids using batch norm on a bunch of sparse images 
+            - i.e sparse signal should be more preserved 
+    """
+    def __init__(self, in_ch, out_ch, stride=1, groups=8):
+        super().__init__()
+        g = min(groups, out_ch)
+        self.conv1 = nn.Conv2d(in_ch, out_ch, 3, stride=stride, padding=1, bias=False)
+        self.norm1 = nn.GroupNorm(g, out_ch)
+        self.conv2 = nn.Conv2d(out_ch, out_ch, 3, stride=1, padding=1, bias=False)
+        self.norm2 = nn.GroupNorm(g, out_ch)
+        nn.init.zeros_(self.norm2.weight)  # identity-at-init
+
+        self.act = nn.GELU()
+
+        self.shortcut = nn.Identity()
+        if stride != 1 or in_ch != out_ch:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(in_ch, out_ch, 1, stride=stride, bias=False),
+                nn.GroupNorm(g, out_ch),
+            )
+
+    def forward(self, x):
+        out = self.act(self.norm1(self.conv1(x)))
+        out = self.norm2(self.conv2(out))
+        out = self.act(out + self.shortcut(x))
+        return out
+
+
+class SegmentedMapEncoder(nn.Module):
+    """
+    encoder for the 3-channel segmented movable map [robot, target_box, goal_slot] (binary, robot-centric)
+
+    Output: (B, n_tokens, D) for cross-attention
+      - Strided convs only -> no max-pool which would erase the ~10 px goal blob.
+      - Spatial precision is preserved when compared to the patch encoder (16x16 tokens still produced)
+    """
+    def __init__(self, in_channels=3, D=256, map_size=128):
+        super().__init__()
+        assert map_size % 8 == 0, "map_size must be divisible by 8"
+
+        self.net = nn.Sequential(
+            ResBlock(in_channels, 32, stride=2),  # feat map: 128 -> 64
+            ResBlock(32, 64, stride=2),  # 64 -> 32
+            ResBlock(64, D, stride=2),  # 32 -> 16, project to D channels
+        )
+        n_tokens = (map_size // 8) ** 2
+        self.pos_embed = nn.Parameter(torch.zeros(1, n_tokens, D))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+
+    def forward(self, x):
+        """
+        args:
+            - x: (B, C, H, W)
+        returns:
+            - (B, n_tokens, D)
+        """
+        x = self.net(x)
+        x = rearrange(x, "B D H W -> B (H W) D")
+        return x + self.pos_embed
+
+
 class PatchObsEncoder(nn.Module):
     def __init__(self, in_channels, D, map_size=128, patch_size=8):
         super().__init__()
@@ -13,7 +78,7 @@ class PatchObsEncoder(nn.Module):
         n_patches = (map_size // patch_size) ** 2
         self.pos_embed = nn.Parameter(torch.zeros(1, n_patches, D))
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
-    
+
     def forward(self, x):
         """
         args:
@@ -154,29 +219,6 @@ class SpatialSoftmax(nn.Module):
         return feature_keypoints
 
 
-class ResBlock(nn.Module):
-    def __init__(self, in_ch, out_ch, stride=1):
-        super().__init__()
-        self.conv1 = nn.Conv2d(in_ch, out_ch, 3, stride=stride, padding=1, bias=False)
-        self.bn1 = nn.BatchNorm2d(out_ch)
-        self.conv2 = nn.Conv2d(out_ch, out_ch, 3, stride=1, padding=1, bias=False)
-        self.bn2 = nn.BatchNorm2d(out_ch)
-        self.act = nn.GELU()
-
-        self.shortcut = nn.Identity()
-        if stride != 1 or in_ch != out_ch:
-            self.shortcut = nn.Sequential(
-                nn.Conv2d(in_ch, out_ch, 1, stride=stride, bias=False),
-                nn.BatchNorm2d(out_ch),
-            )
-
-    def forward(self, x):
-        out = self.act(self.bn1(self.conv1(x)))
-        out = self.bn2(self.conv2(out))
-        out = self.act(out + self.shortcut(x))
-        return out
-
-
 class ObsEncoder(nn.Module):
     def __init__(self, in_channels=1, D=256, num_kp=16, map_size=128):
         """
@@ -209,6 +251,8 @@ class ObsEncoder(nn.Module):
         keypoints = self.spatial_softmax(features)  # (B, num_kp, 2)
         tokens = self.kp_proj(keypoints)  # (B, num_kp, D)
         return tokens
+
+
 
 
 # class ResNet18:

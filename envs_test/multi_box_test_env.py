@@ -16,6 +16,7 @@ from envs_common.common.controller.position_controller import PositionController
 from envs_common.common.renderer import Renderer
 from envs_common.common.robot import Robot
 from envs_common.common.sim_utils import generate_sim_agent
+from trajectory_planner.planner_components.trajectory_decoder import CausalTrajDecoder
 import skills.types
 
 # collision types (same as training env)
@@ -124,6 +125,12 @@ class MultiBoxTestEnv(BaseEnv):
 
         # skills
         self.disengage_radius = self.cfg["skills"]["disengage_radius"]
+        # Distance below which we proactively flip to PushBoxToGoal even without contact.
+        # Independent of disengage_radius (which is the hysteresis "stay in push" threshold).
+        # Defaults to disengage_radius if not in yaml; tune larger to enter push earlier.
+        self.skill_switch_threshold = self.cfg["skills"].get(
+            "skill_switch_threshold", self.disengage_radius
+        )
 
         # mutable state -> reset() reinits all of these
         self.space = None
@@ -705,21 +712,17 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
 
 
     # load model
-    from trajectory_planner.eval_config import EvalConfig
-
-    eval_cfg = EvalConfig(
-        horizon=cfg.get("horizon", 6),
-        n_obs_steps=cfg.get("n_obs_steps", 2),
-        seed=seed,
-    )
+    from trajectory_planner.eval_config import SequentialEvalConfig, InterleaveEvalConfig
 
     if model_type == "interleave":
         from trajectory_planner.interleave_diffusion import InterleaveDiffusionPlanner
+        eval_cfg = InterleaveEvalConfig(seed=seed)
         policy = InterleaveDiffusionPlanner.from_checkpoint(
             ckpt_path, eval_cfg, trained_DDP=trained_DDP)
     elif model_type == "sequential":
-        from trajectory_planner.sequential_diffusion import TwoPhaseDiffusionPlanner
-        policy = TwoPhaseDiffusionPlanner.from_checkpoint(
+        from trajectory_planner.sequential_diffusion import SequentialDiffusionPlanner
+        eval_cfg = SequentialEvalConfig(seed=seed)
+        policy = SequentialDiffusionPlanner.from_checkpoint(
             ckpt_path, eval_cfg, trained_DDP=trained_DDP)
     elif model_type == "Diffusion Policy":
         from baselines.DiffusionPolicy.policy import DiffusionUnetImagePolicy
@@ -750,11 +753,14 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
         n_obs_steps=policy.n_obs_steps,
         dilate_static=occ_cfg.get("dilate_static", False),
         robot_radius=cfg["robot"]["bumper_width"] / 2,
+        # Required for the 3-channel segmented movable map [robot, target_box, goal_slot]
+        goal_half_extent=cfg["box"]["length"] / 2.0,
     )
 
     controller = PositionController(
         map_width=cfg["arena"]["width"],
         map_height=cfg["arena"]["height"],
+        obs_dt=cfg["sim"]["obs_dt"],
     )
 
     # timing in the env
@@ -864,26 +870,32 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
             _, k_mask = env.get_k_nearest_unplaced(current_box_idx, k_nearest)
             dist_to_box = env.dist_robot_to_box(current_box_idx)
 
+            # Two thresholds:
+            #   - skill_switch_threshold = enter PushBoxToGoal (avoids the
+            #     "afraid to make contact" failure mode at the pre-push pose since NavigateTo
+            #     demos terminate without contact)
+            #   - disengage_radius = hysteresis to stay in push once entered
             contact_check = env._in_contact_w_robot(env.box_bodies[current_box_idx])
-            if contact_check:
-                skill_token = 1  # PushBoxToGoal
+            if contact_check or dist_to_box < env.skill_switch_threshold:
+                skill_token = 1
             elif env.current_skill == "PushBoxToGoal" and dist_to_box < env.disengage_radius:
-                skill_token = 1  # PushBoxToGoal, theres some hystersis for this skill before switching to navigateTo
+                skill_token = 1  # PushBoxToGoal
             else:
-                skill_token = 0
+                skill_token = 0  # NavigateTo
 
+            # ! IMP: new model expects goal_pose = upcoming PUSH goal during both skills
+            # matches the next_push_goal data fix 
+            goal = np.array(env.goal_positions[current_goal_idx], dtype=np.float32)
             if skill_token == 1:
-                goal = np.array(env.goal_positions[current_goal_idx], dtype=np.float32)
                 env.current_skill = "PushBoxToGoal"
             else:
-                goal = target_pos.copy()
                 env.current_skill = "NavigateTo"
 
             # build obs
             
             placed_shapes = [env.box_shapes[i] for i in env.placed_boxes]
             unplaced_shapes = [env.box_shapes[i] for i in range(len(env.box_shapes))
-                               if i not in env.placed_boxes]
+                               if i not in env.placed_boxes and i != current_box_idx]
             obs = obs_builder.build(
                 space=env.space,
                 robot_body=env._robot,
@@ -892,58 +904,66 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
                 goal_pos=goal,
                 skill_token_int=skill_token,
                 wall_collision_type=COL_WALL,
+                target_box_shape=env.box_shapes[current_box_idx],
                 box_mask=k_mask,
                 device=device,
             )
+
+            # robot_history / target_history / movable_positions are in the obs-step robot frame
+            # goal_pose / target_pose / robot_pose stay in world frame
             norm = policy.normalizer.normalize({
                 'robot_traj': obs['robot_history'],
                 'target_traj': obs['target_history'],
-                'target_pose': obs['target_current_unnorm'],
-                'goal_pose': obs['goal_pose'],
                 'movable_positions': obs['movable_positions'],
             })
 
-            # sample traj from model
-            guide_goal = obs['goal_unnorm'] if skill_token == 1 else None
-            guide_target = obs['target_current_unnorm'] if skill_token == 1 else None
-
-            robot_future, obj_future = policy.sample_future_poses(
+            # object future only used in guidance 
+            robot_future, _ = policy.sample_future_poses(
                 robot_history_norm=norm['robot_traj'],
                 target_history_norm=norm['target_traj'],
-                target_pose_norm=norm['target_pose'],
-                goal_pose_norm=norm['goal_pose'],
+                target_pose=obs['target_pose'],
+                goal_pose=obs['goal_pose'],
+                robot_pose=obs['robot_pose'],
                 movable_positions=norm['movable_positions'],
                 static_map=obs['static_map'],
                 movable_map=obs['movable_map'],
                 box_mask=obs['box_mask'],
                 skill_token=obs['skill_token'],
-                goal_unnorm=guide_goal,
-                target_current_unnorm=guide_target,
-                image=obs.get('image'),
+                apply_guidance=(skill_token == 1),
+                image=obs['image'],
             )
 
-            # unnorm traj 
+            # unnorm traj -> still in obs-step robot frame so rotate xy back to world
             robot_future_unnorm = policy.normalizer.unnormalize(
                 {'robot_traj': robot_future}
-            )['robot_traj']  # (1, Tp, 4)
+            )['robot_traj']  # (1, Tp, 4) robot frame
 
             robot_current = env.get_robot_pose_4d()
-            future_np = robot_future_unnorm[0].detach().cpu().numpy()
+            anchor_xy = obs['robot_pose'][0, :2]
+            anchor_theta = obs['robot_pose'][0, 2]
+            # ! IMP: convert full 4D pose (xy + sin/cos heading) back to world frame.
+            robot_future_world = CausalTrajDecoder.from_robot_frame_4d(
+                robot_future_unnorm, anchor_xy, anchor_theta)  # (1, Tp, 4) world frame
+            future_np = robot_future_world[0].detach().cpu().numpy()
             path, move_signs = controller.convert_waypoints(robot_current, future_np)
             env.planned_path = path
 
             # execute full predicted traj
-            for wp_idx in range(Tp):
-                target_wp = path[wp_idx + 1]
-                move_sign = move_signs[wp_idx]
+            # controller indexes the planned reference by elapsed plan time so advance t_elapsed once per render
+            # reset to 0 at each replan
+            t_elapsed = 0.0
+            ctrl_dt = 1.0 / env.render_fps
 
-                # ! may need to tune this, only giving frames_per_segment to reach waypoint 
-                # which should be fine since this is the same as training 
+            for wp_idx in range(Tp):
+                # ! may need to tune this, only giving frames_per_segment to reach waypoint
+                # which should be fine since this is the same as training
                 for _ in range(frames_per_segment):
                     robot_pose_4d = env.get_robot_pose_4d()
-                    fwd, ang, dist = controller.compute_control(robot_pose_4d, target_wp, move_sign)
+                    fwd, ang, dist = controller.compute_control(
+                        robot_pose_4d, env.planned_path, t_elapsed, move_signs)
 
                     env.step((fwd, ang))
+                    t_elapsed += ctrl_dt
 
                     if render_on:
                         env.render()

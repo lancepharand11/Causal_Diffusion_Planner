@@ -140,7 +140,7 @@ class WorkspaceObsEncoder(ModuleAttrMixin):
             movable_positions  (B, K, To, 2)
             box_mask           (B, K)   float
             skill_token        (B,)     int64
-
+    s
         Returns
         -------
         (B, output_dim) float tensor
