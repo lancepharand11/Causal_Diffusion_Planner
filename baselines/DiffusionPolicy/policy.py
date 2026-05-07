@@ -346,11 +346,12 @@ class DiffusionUnetImagePolicy(BasePolicy):
         }
         return result
     
-    def sample_future_poses(self, 
+    def sample_future_poses(self,
                             robot_history_norm: torch.Tensor,
                             target_history_norm: torch.Tensor,
-                            target_pose_norm: torch.Tensor,
-                            goal_pose_norm: torch.Tensor,
+                            target_pose: torch.Tensor,
+                            goal_pose: torch.Tensor,
+                            robot_pose: torch.Tensor,
                             movable_positions: torch.Tensor,
                             static_map: torch.Tensor,
                             movable_map: torch.Tensor,
@@ -366,26 +367,18 @@ class DiffusionUnetImagePolicy(BasePolicy):
         robot_angle = robot_history_norm[:, 0, 2]
         robot_4d = np.stack([robot_xy[:, 0], robot_xy[:, 1],
                              np.sin(robot_angle), np.cos(robot_angle)], axis=-1)  # (N, 4)
-        
-        # K = self.k_nearest
-        # k_cols = self._get_k_nearest_unplaced(all_poses, box_placed, target_idx, obs_step)
-        # mov_xy = np.zeros((K, self.n_obs, 2), dtype=np.float32)
-        # box_mask = (k_cols >= 0)
-        # for ki in range(K):
-        #     col = k_cols[ki]
-        #     if col >= 0:
-        #         mov_xy[ki] = all_poses[:obs_step + 1, col, :2]
+
         obs_dict = {
             'obs': {
                 'image': image,                 # (T, C, H, W)
                 'robot_pose': robot_4d,         # (T, 4)
                 'target_history': target_history_norm,  # (n_obs, 2)
-                'goal_pose': goal_pose_norm,           # (2,)
+                'goal_pose': goal_pose,                # (2,)
                 'static_map': static_map,       # (1, H, W)
                 'movable_map': movable_map,     # (1, H, W)
                 'movable_positions': movable_positions,    # (K, n_obs, 2)
                 'box_mask': box_mask,           # (K,)
-                'skill_token': skill_token, 
+                'skill_token': skill_token,
             },
             'action': robot_4d
         }
@@ -425,9 +418,10 @@ class DiffusionUnetImagePolicy(BasePolicy):
             **self.kwargs)
         
         # unnormalize prediction
-        naction_pred = nsample[...,:Da] # TODO: unnormalize happens outside of this 
-        return naction_pred
+        naction_pred = nsample[...,:Da] # TODO: unnormalize happens outside of this
+        return naction_pred, None
 
+    # DO NOT USE, check envs_test/multi_box_test_env.py
     def evaluate(
         self,
         cls, 
