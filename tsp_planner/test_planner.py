@@ -11,7 +11,7 @@ import argparse
 import matplotlib.pyplot as plt
 
 from envs_training.training_offline_methods.env import BoxPushTrainingEnv
-from tsp_planner.planner import GTSPPlanner
+from tsp_planner.planner import TSPPlanner
 
 
 def plot_tour(env, state, tour: list[str], save_path: str | None = None) -> None:
@@ -98,7 +98,7 @@ def main():
     env = BoxPushTrainingEnv()
     world_state = env.reset(seed=args.seed)
 
-    planner = GTSPPlanner()
+    planner = TSPPlanner()
     state = planner.snapshot(world_state, env.attribute_dict)
 
     print(f"snapshot: {len(state.boxes)} boxes, {len(state.goals)} goals")

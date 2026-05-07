@@ -11,8 +11,8 @@ from tsp_planner.solve_tsp import solve_with_lkh
 
 from tsp_planner.core import BoxState, GoalState, PlannerState
 
-class GTSPPlanner:
-    """High-level planner: snapshot -> GTSP graph -> ordered visit sequence."""
+class TSPPlanner:
+    """High-level planner: snapshot -> TSP graph -> ordered visit sequence."""
 
     def __init__(self):
         self.state: Optional[PlannerState] = None
@@ -72,5 +72,5 @@ class GTSPPlanner:
         return self.state
 
     def solve(self) -> list[str]:
-        """Build the GTSP graph from self.state and return an ordered box visit sequence."""
+        """Build the TSP graph from self.state and return an ordered box visit sequence."""
         return solve_with_lkh(self.state)

@@ -786,7 +786,7 @@ class CausalTrajDecoder(nn.Module):
                                     used to rotate world-frame goal/target into the robot frame
             - active_window: (B, T, pose_dim) -> [clean hist + noisy future traj] for robot OR object
                 - NOTE: pose_dim varies here. xy is in obs-step robot frame.
-            - goal_pos: (B, goal_dim) -> WORLD-frame goal from the GTSP planner for the skill
+            - goal_pos: (B, goal_dim) -> WORLD-frame goal from the TSP planner for the skill
                                           (both robot and target object share this in common)
             - scene_tokens: (B, N_scene, D) -> same for both phases
             - phase: "A" for robot and "B" for object

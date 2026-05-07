@@ -17,6 +17,7 @@ from envs_common.common.renderer import Renderer
 from envs_common.common.robot import Robot
 from envs_common.common.sim_utils import generate_sim_agent
 from trajectory_planner.planner_components.trajectory_decoder import CausalTrajDecoder
+from tsp_planner.planner import TSPPlanner
 import skills.types
 
 # collision types (same as training env)
@@ -44,7 +45,7 @@ class MultiBoxTestEnv(BaseEnv):
     N boxes spawned at random positions every episode.
 
     Inference loop:
-        1. Skill decomp: GTSP/TSP Planner OR Greedy assignment (nearest unplaced box to robot -> nearest unassigned goal) 
+        1. Skill decomp: TSP Planner OR Greedy assignment (nearest unplaced box to robot -> nearest unassigned goal)
         2. Build observation via ObsBuilder (placed boxes are in static map)
         3. Sample trajectory from the diffusion planner
         4. Execute via PositionController (one full chunk, then replan)
@@ -57,7 +58,7 @@ class MultiBoxTestEnv(BaseEnv):
     CAPTION = "Multi-Box Test"
     ENV_LABEL = "Multi-Box"
 
-    VALID_STRATEGIES = {"greedy", "gtsp"}
+    VALID_STRATEGIES = {"greedy", "tsp"}
 
     def __init__(self, base_cfg_path=None, test_cfg_path=None,
                  goal_tolerance=None, render_on=True,
@@ -353,8 +354,8 @@ class MultiBoxTestEnv(BaseEnv):
         """
         if self.assignment_strategy == "greedy":
             return self._greedy_next_assignment()
-        elif self.assignment_strategy == "gtsp":
-            return self._gtsp_next_assignment()
+        elif self.assignment_strategy == "tsp":
+            return self._tsp_next_assignment()
 
     def _greedy_next_assignment(self):
         """
@@ -391,17 +392,39 @@ class MultiBoxTestEnv(BaseEnv):
 
         return best_box, best_goal
 
-    def _gtsp_next_assignment(self):
+    def _tsp_next_assignment(self):
         """
-        TODO: implement GTSP solver
-        
-        Expected output:
-            - ordered list of (box_idx, goal_idx) for all remaining boxes
-            - return the first pair and store self.assignments[box_idx] = goal_idx
+        Solve a TSP over remaining (unplaced) boxes and unassigned goals,
+        return the first (box_idx, goal_idx) pair from the resulting tour,
+        and record it in self.assignments.
         """
-        raise NotImplementedError(
-            "GTSP planner not yet implemented. Use assignment_strategy='greedy'."
-        )
+        if len(self.placed_boxes) >= len(self.box_bodies):
+            return None, None
+
+        if not hasattr(self, "_tsp_planner"):
+            self._tsp_planner = TSPPlanner()
+
+        placed_box_names = {f"box_{i}" for i in self.placed_boxes}
+        assigned_goal_names = {f"goal_{j}" for j in self.assignments.values()}
+
+        world_state = self.get_world_state()
+        ws_filtered = {
+            k: v for k, v in world_state.items()
+            if k == "robot" or k not in placed_box_names
+        }
+        ad_filtered = {
+            k: v for k, v in self.attribute_dict.items()
+            if k not in placed_box_names and k not in assigned_goal_names
+        }
+
+        self._tsp_planner.snapshot(ws_filtered, ad_filtered)
+        tour = self._tsp_planner.solve()
+        # tour: ["start", "box_i", "goal_j", ..., "end"]
+        box_idx = int(tour[1].split("_")[1])
+        goal_idx = int(tour[2].split("_")[1])
+
+        self.assignments[box_idx] = goal_idx
+        return box_idx, goal_idx
 
     def check_box_at_goal(self, box_idx, goal_idx):
         """
@@ -697,7 +720,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
         - goal_tolerance: override goal tolerance (meters). None = use config default
         - trained_DDP: whether checkpoint was trained with DDP
         - seed: random seed
-        - assignment_strategy: 'greedy' or 'gtsp'
+        - assignment_strategy: 'greedy' or 'tsp'
     """
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -959,7 +982,7 @@ def make_eval_parser(description="Multi-box push test"):
     parser.add_argument("--goal_tolerance", type=float, default=None,
                         help="Override goal tolerance in meters (default: use config)")
     parser.add_argument("--trained_ddp", action="store_true", default=True)
-    parser.add_argument("--assignment", type=str, choices=["greedy", "gtsp"], default="greedy",
+    parser.add_argument("--assignment", type=str, choices=["greedy", "tsp"], default="greedy",
                         help="Box-to-goal assignment strategy (default: greedy)")
     parser.add_argument("--seed", type=int, default=42)
     return parser
