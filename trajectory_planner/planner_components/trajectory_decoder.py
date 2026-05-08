@@ -3,7 +3,7 @@ import torch
 # from trajectory_planner.planner_components.attention import Attention
 # from trajectory_planner.planner_components.pose_mlp import PoseDecoder, PoseEncoder
 from trajectory_planner.planner_components.obs_encoder import (
-    ObsEncoder, PatchObsEncoder, SegmentedMapEncoder,
+    StaticMapEncoder, SegmentedMapEncoder, BoxPoseMixerEncoder
 )
 # from trajectory_planner.planner_components.diffusion_components import SinusoidalPosEmb
 
@@ -120,40 +120,6 @@ class TimestepEmbedder(nn.Module):
         return self.mlp(t_freq)
 
 
-class MixerBlock(nn.Module):
-    """
-    from: https://github.com/ZhengYinan-AIR/Diffusion-Planner/blob/main/diffusion_planner/model/module/mixer.py
-    """
-    def __init__(self, tokens_mlp_dim, channels_mlp_dim, dropout):
-        super().__init__()
-        self.norm1 = nn.LayerNorm(channels_mlp_dim)
-        self.channels_mlp = nn.Sequential(
-            nn.Linear(channels_mlp_dim, channels_mlp_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(channels_mlp_dim, channels_mlp_dim),
-            nn.Dropout(dropout)
-        )
-        self.norm2 = nn.LayerNorm(channels_mlp_dim)
-        self.tokens_mlp = nn.Sequential(
-            nn.Linear(tokens_mlp_dim, tokens_mlp_dim),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(tokens_mlp_dim, tokens_mlp_dim),
-            nn.Dropout(dropout)
-        )
-
-    def forward(self, x):
-        # ! Come back and check shapes here
-        y = self.norm1(x)
-        y = y.permute(0, 2, 1)
-        y = self.tokens_mlp(y)
-        y = y.permute(0, 2, 1)
-        x = x + y
-        y = self.norm2(x)
-        return x + self.channels_mlp(y)
-
-
 class SelfAttentionBlock(nn.Module):
     def __init__(self, D, num_heads, dim_feedforward=None, dropout=0.1):
         super().__init__()
@@ -190,42 +156,6 @@ class SelfAttentionBlock(nn.Module):
         return x
 
 
-class BoxPoseMixerEncoder(nn.Module):
-    """
-    Per box MLP projection + MLP-mixer for cross box reasoning 
-    """
-    def __init__(self, box_pose_dim, D, N_boxes, mixer_depth=2, dropout=0.1):
-        super().__init__()
-        self.per_box_proj = nn.Sequential(
-            nn.Linear(box_pose_dim, D), 
-            nn.GELU(), 
-            nn.Dropout(dropout), 
-            nn.Linear(D, D),
-            nn.Dropout(dropout)
-        )
-        self.mixer_blocks = nn.ModuleList([
-            MixerBlock(tokens_mlp_dim=N_boxes, channels_mlp_dim=D, dropout=dropout) for _ in range(mixer_depth)
-        ])
-        self.norm = nn.LayerNorm(D)
-    
-    def forward(self, box_poses, box_mask):
-        """
-        args:
-            - box_poses: (B, N_boxes, n_obs_steps * box_pose_dim)
-            - box_mask: (B, N_boxes) -> True for valid, False for an nan that was added for padding 
-        # ! IMP: be sure to replace nans with 0s before passing the box poses in
-        """
-
-        x = self.per_box_proj(box_poses)
-        x = x * box_mask.unsqueeze(-1)  # apply mask before and after each block 
-
-        for block in self.mixer_blocks:
-            x = block(x)
-            x = x * box_mask.unsqueeze(-1)
-        
-        return self.norm(x)
-
-
 class ContextEncoder(nn.Module):
     """
     Scene context encoder -> produces tokens that are used for cross-attn in the decoder 
@@ -236,36 +166,14 @@ class ContextEncoder(nn.Module):
                  fusion_depth=2, patch_size=8, dropout=0.1):
         super().__init__()
         self.D = D
-        # self.n_scene_tokens = 1 + n_movable
-
-        # self.obstacle_encoder = ObstacleRayEncoder(D=D, dropout=dropout)
-        # self.movable_encoder = MovableObjEncoder(D=D, dropout=dropout)
-        # self.static_encoder = ObsEncoder(in_channels=map_n_channels, D=D)
-        # self.movable_encoder = ObsEncoder(in_channels=map_n_channels, D=D)
-
+  
         self.box_pos_encoder = BoxPoseMixerEncoder(box_pose_dim=box_pose_dim * n_obs_steps, D=D, N_boxes=N_boxes, dropout=dropout)
-        self.static_encoder = PatchObsEncoder(
-            in_channels=static_map_n_channels, D=D, map_size=map_size, patch_size=patch_size)
-        # 3-channel segmented movable map [robot, target_box, goal_slot] -> ResBlock CNN
-        self.movable_encoder = SegmentedMapEncoder(
-            in_channels=movable_map_n_channels, D=D, map_size=map_size)
+                
+        self.movable_encoder = SegmentedMapEncoder(in_channels=movable_map_n_channels, D=D, map_size=map_size)  # 3-channel segmented movable map [robot, target_box, goal_slot] -> ResBlock CNN
 
-        # # position emb: (x, y, one_hot_encoding for type) -> D
-        # # ex:
-        #     # obstacle_summary: [x, y, 1, 0]
-        #     # movable_box: [x, y, 0, 1]
-        # self.pos_emb = nn.Linear(4, D)
+        self.static_encoder = StaticMapEncoder(in_channels=static_map_n_channels, D=D, map_size=map_size)  # 2 channel static map (occupancy + EDT)
 
-        # # target box current pose embed
-        # self.target_proj = nn.Sequential(
-        #     nn.Linear(box_pose_dim, D), 
-        #     nn.GELU(), 
-        #     nn.Dropout(dropout),
-        #     nn.Linear(D, D), 
-        #     nn.Dropout(dropout)
-        # )
-
-        # 0=movable box position, 1=movable box orientation in map, 2=obstacle
+        # 0=other movable box positions, 1=target box segmented map, 2=obstacle
         self.type_embed = nn.Embedding(3, D)
 
         # self attn over all scene tokens 
@@ -279,34 +187,34 @@ class ContextEncoder(nn.Module):
         args:
             - other_box_poses: (B, N_boxes, n_obs_steps, box_pose_dim).
                 This is other boxes that are near the robot. there are the N nearest boxes over n_obs_steps
-            - static_map: (B, 1, H, W)
-            - movable_map: (B, 1, H, W)
+            - static_map: (B, 2, H, W)
+            - movable_map: (B, 3, H, W)
             - box_mask: (B, N_boxes) -> tells which boxes are real (had to pad w/ nans since variable amount of boxes)
-            # - target_pose: (B, box_pose_dim) -> target box current pose at obs_step
 
-        returns:
-            - scene_tokens: (B, N_scene, D)
-            - scene_kpm: (B, N_scene) bool, True=valid — to mask padded box slots in downstream cross-attn
+        returns dict:
+            - "static": (B, N_static, D) static map tokens, kept raw for dedicated cross-attn
+                        budget downstream (no kpm needed, every patch is valid)
+            - "scene":  (B, N_boxes + N_movable, D) box_pose + movable_patches, fused via self-attn
+            - "scene_kpm": (B, N_boxes + N_movable) bool, True=valid
         """
         other_box_poses_flat = rearrange(other_box_poses, "B N To P -> B N (To P)")
         box_pos_tokens = self.box_pos_encoder(other_box_poses_flat, box_mask) + self.type_embed.weight[0]
         box_enc_tokens = self.movable_encoder(movable_map) + self.type_embed.weight[1]
         static_tokens = self.static_encoder(static_map) + self.type_embed.weight[2]
-        # target_tokens = self.target_proj(target_pose).unsqueeze(1) + self.type_embed.weight[3]
 
-        scene = torch.cat([box_pos_tokens, box_enc_tokens, static_tokens], dim=1)
+        # fuse only box_pose + movable_patches; static stays raw to preserve spatial precision
+        # and gets its own cross-attn budget downstream.
+        scene = torch.cat([box_pos_tokens, box_enc_tokens], dim=1)
 
-        # build mask for self attn
         B = box_mask.shape[0]
-        n_other = box_enc_tokens.shape[1] + static_tokens.shape[1]
-        other_mask = torch.ones(B, n_other, dtype=torch.bool, device=box_mask.device)
-        comb_mask = torch.cat([box_mask, other_mask], dim=1)  # (B, N_scene)
+        movable_mask = torch.ones(B, box_enc_tokens.shape[1], dtype=torch.bool, device=box_mask.device)
+        scene_kpm = torch.cat([box_mask, movable_mask], dim=1)  # (B, N_boxes + N_movable)
 
         for block in self.fusion:
-            scene = block(scene, mask=comb_mask)
+            scene = block(scene, mask=scene_kpm)
 
-        out = self.norm(scene)
-        return out, comb_mask
+        scene = self.norm(scene)
+        return {"static": static_tokens, "scene": scene, "scene_kpm": scene_kpm}
 
 
 class DiTBlock(nn.Module):
@@ -316,11 +224,13 @@ class DiTBlock(nn.Module):
     Cross-attention w/ the scene info 
     self attn across time and then space -> follows: https://arxiv.org/pdf/2102.05095
     """
-    def __init__(self, D, num_heads, dropout=0.0, mlp_ratio=4.0):
+    def __init__(self, D, num_heads, dropout=0.0, mlp_ratio=4.0, use_static_cross_attn=True):
         super().__init__()
         mlp_hidden = int(D * mlp_ratio)
 
-        # temp self attn 
+        self.use_static_cross_attn = use_static_cross_attn
+
+        # temp self attn
         self.temp_norm = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)
         self.temp_mod1 = ShiftScaleMod(D)
         self.temp_self_attn = nn.MultiheadAttention(D, num_heads, dropout, batch_first=True)
@@ -329,7 +239,7 @@ class DiTBlock(nn.Module):
         # # TEST: replace temporal self-attn with depthwise-on-T 1D conv (kernel=3, stride=1, padding=1 to preserve T)
         # self.temp_conv = nn.Conv1d(D, D, kernel_size=3, stride=1, padding=1, padding_mode='replicate')
 
-        # spatial self attn 
+        # spatial self attn
         self.spatial_norm = nn.LayerNorm(D, elementwise_affine=False, eps=1e-6)
         self.spatial_mod1 = ShiftScaleMod(D)
         self.spatial_self_attn = nn.MultiheadAttention(D, num_heads, dropout, batch_first=True)
@@ -345,7 +255,14 @@ class DiTBlock(nn.Module):
         )
         self.ffn_mod2 = ZeroScaleMod(D)
 
-        # cross-attn w/ the scene -> no adaLN
+        # dedicated static cross-attn -> own attention budget, runs first so trajectory
+        # tokens absorb obstacle/feasibility info before scene/intent and approach/precision.
+        # Skipped when no_scene_encoder=True (no static tokens are produced upstream)
+        if use_static_cross_attn:
+            self.norm_static = nn.LayerNorm(D)
+            self.static_cross_attn = nn.MultiheadAttention(D, num_heads, dropout, batch_first=True)
+
+        # cross-attn w/ the scene (box_pose + movable_patches) -> no adaLN
         # -> should be fine w/o adaLN since final layer has a shift scale
         self.norm3 = nn.LayerNorm(D)
         self.cross_attn = nn.MultiheadAttention(D, num_heads, dropout, batch_first=True)
@@ -356,7 +273,7 @@ class DiTBlock(nn.Module):
             nn.Linear(mlp_hidden, D),
         )
 
-        # NEW: dedicated cross-attn for appr feature tokens ([box_rf, disp_vec_rf_unit]).
+        # dedicated cross-attn for appr feature tokens ([box_rf, disp_vec_rf_unit]).
         # Separate from scene cross-attn so the small num of tokens signal doesn't compete
         # with a large number of movable map patch tokens for attention budget
         self.norm_appr = nn.LayerNorm(D)
@@ -366,7 +283,9 @@ class DiTBlock(nn.Module):
 
         # cross-attention logging (off by default to avoid memory/compute cost)
         self._log_attn = False
+        self._last_static_attn_weights = None
         self._last_attn_weights = None
+        self._last_appr_attn_weights = None
 
     def reset_parameters(self):
         for p in self.parameters():
@@ -381,15 +300,19 @@ class DiTBlock(nn.Module):
         self.ffn_mod1.reset_parameters()
         self.ffn_mod2.reset_parameters()
 
-    def forward(self, x, y, cross_c=None, spatial_mask=None, scene_kpm=None, appr_tokens=None):
+    def forward(self, x, y, static_c=None, scene_c=None, spatial_mask=None,
+                scene_kpm=None, appr_tokens=None):
         """
         x: (B, T, K, D) — robot and target object trajectory tokens -> takes in the full horizon (T_o + T_a)
-        cross_c: (B, N_scene, D) — scene context
         y: (B, D) — adaLN conditioning
+        static_c: (B, N_static, D) — static map tokens (own cross-attn budget, runs first)
+        scene_c:  (B, N_boxes + N_movable, D) — fused box_pose + movable_patches tokens
         spatial_mask: used for phase A denoising process to mask the target object traj
                     tokens in x since its not supposed to have that info
-        scene_kpm: (B, N_scene) bool, True=valid — padded-box slots in cross_c are masked out
+        scene_kpm: (B, N_boxes + N_movable) bool, True=valid — padded-box slots are masked out
         appr_tokens: (B, N_appr, D) appr feature tokens (box_rf, disp_vec)
+
+        Cross-attn order: static (feasibility) -> scene (intent) -> appr (precision) -> mlp2.
         """
         B, T, K, D = x.shape
 
@@ -400,7 +323,7 @@ class DiTBlock(nn.Module):
         x2 = self.temp_self_attn(x2, x2, x2)[0]
         x = self.temp_mod2(x2, y_t) + x
 
-        # spatial self-attn w/ adaLn -> skip when K=1 since that's phase A, only the robot 
+        # spatial self-attn w/ adaLn -> skip when K=1 since that's phase A, only the robot
         if K > 1:
             x = rearrange(x, "(B K) T D -> (B T) K D", B=B)
             y_s = y[:, None, :].expand(B, T, D).reshape(B * T, D)
@@ -411,35 +334,51 @@ class DiTBlock(nn.Module):
         else:
             x = rearrange(x, "(B K) T D -> B T K D", B=B)
 
-        # FFN w/ adaLN 
+        # FFN w/ adaLN
         y_ffn = y[:, None, None, :].expand(B, T, K, D)
         x2 = self.ffn_mod1(self.norm2(x), y_ffn)
         x2 = self.mlp1(x2)
         x = self.ffn_mod2(x2, y_ffn) + x
 
-        # cross-attention to scene
-        if cross_c is not None: 
-            x_flat = rearrange(x, "B T K D -> B (T K) D")  # flatten to traj tokens for use in cross-attn
-            cross_kpm = ~scene_kpm if scene_kpm is not None else None  # True=ignore
-            attn_out, attn_w = self.cross_attn(
-                self.norm3(x_flat), cross_c, cross_c,
-                key_padding_mask=cross_kpm,
-                need_weights=self._log_attn,
-                average_attn_weights=False,
-            )
-            x_flat = x_flat + attn_out
-            if self._log_attn:
-                self._last_attn_weights = attn_w.detach()  # (B, H, T_q, N_scene)
+        # cross-attention chain: static -> scene -> approach
+        if static_c is not None or scene_c is not None or appr_tokens is not None:
+            x_flat = rearrange(x, "B T K D -> B (T K) D")  # flatten to traj tokens for cross-attn
 
-            # NEW: approach cross-attn -> own attention budget
-            # Runs after scene so trajectory tokens have absorbed scene context first,
-            # then refine with the precise numerical goal direction.
+            # 1. static cross-attn -> dedicated obstacle/feasibility budget
+            if static_c is not None and self.use_static_cross_attn:
+                s_out, s_w = self.static_cross_attn(
+                    self.norm_static(x_flat), static_c, static_c,
+                    need_weights=self._log_attn,
+                    average_attn_weights=False,
+                )
+                x_flat = x_flat + s_out
+                if self._log_attn:
+                    self._last_static_attn_weights = s_w.detach()  # (B, H, T_q, N_static)
+
+            # 2. scene cross-attn over box_pose + movable_patches (intent)
+            if scene_c is not None:
+                cross_kpm = ~scene_kpm if scene_kpm is not None else None  # True=ignore
+                attn_out, attn_w = self.cross_attn(
+                    self.norm3(x_flat), scene_c, scene_c,
+                    key_padding_mask=cross_kpm,
+                    need_weights=self._log_attn,
+                    average_attn_weights=False,
+                )
+                x_flat = x_flat + attn_out
+                if self._log_attn:
+                    self._last_attn_weights = attn_w.detach()  # (B, H, T_q, N_boxes + N_movable)
+
+            # 3. approach cross-attn -> precise pose for the push
             if appr_tokens is not None:
-                appr_out, _ = self.appr_cross_attn(
+                appr_out, appr_w = self.appr_cross_attn(
                     self.norm_appr(x_flat), appr_tokens, appr_tokens,
-                    need_weights=False,
+                    need_weights=self._log_attn,
+                    average_attn_weights=False,
                 )
                 x_flat = x_flat + appr_out
+                if self._log_attn:
+                    self._last_appr_attn_weights = appr_w.detach()  # (B, H, T_q, N_appr)
+
             x_flat = x_flat + self.mlp2(self.norm4(x_flat))
             x = rearrange(x_flat, "B (T K) D -> B T K D", T=T, K=K)
 
@@ -529,7 +468,7 @@ class CausalTrajDecoder(nn.Module):
         self.window_len = n_obs_steps + n_future_steps
         self.no_scene_encoder = no_scene_encoder
 
-        # scene encoder (NOTE: goal not included here, that goes to adaLN)
+        # scene encoder
         if not no_scene_encoder:
             self.scene_encoder = ContextEncoder(
                 D=D, box_pose_dim=box_pose_dim, N_boxes=N_boxes, map_size=map_size, n_obs_steps=n_obs_steps,
@@ -564,38 +503,14 @@ class CausalTrajDecoder(nn.Module):
         self.temporal_pos_emb = nn.Parameter(torch.zeros(1, n_obs_steps + n_future_steps, 1, D))  # differentiate timesteps in action horizon 
         self.phase_embed = nn.Embedding(2, D)  # model needs to know which phase of overall process
 
-        # # project denoised robot window from phase A (used in phase B)
-        # self.robot_traj_to_cross = nn.Sequential(
-        #     nn.Linear(pose_dim, D), 
-        #     nn.GELU(),
-        #     nn.Linear(D, D)
-        # )
-
         # adaLn global cond: skill + timestep + goal + target current pose
         self.skill_embed = nn.Embedding(num_skills, D)
         self.t_embedder = TimestepEmbedder(D)
-        # self.goal_mlp = nn.Sequential(
-        #     nn.Linear(goal_dim, D),
-        #     nn.GELU(),
-        #     nn.Linear(D, D)
-        # )
-        # self.target_pose_mlp = nn.Sequential(
-        #     nn.Linear(box_pose_dim, D),
-        #     nn.GELU(),
-        #     nn.Linear(D, D)
-        # )
         self.cond_fusion = nn.Sequential(
             nn.Linear(3*D, D), 
             nn.GELU(), 
             nn.Linear(D, D)
         )
-
-        # OLD: 5D geom_mlp (box_rf + disp_vec_rf_unit + dist) fed into adaLN cond_fusion
-        # self.geom_mlp = nn.Sequential(
-        #     nn.Linear(5, D),
-        #     nn.GELU(),
-        #     nn.Linear(D, D)
-        # )
 
         # split appr feature into adaLN scalar (dist) + two cross-attn tokens
         # cond_fusion stays 3*D -> D so adaLN inputs size is unchanged.
@@ -615,43 +530,37 @@ class CausalTrajDecoder(nn.Module):
             nn.GELU(),
             nn.Linear(D, D),
         )
-        # # current robot pose at obs_step in WORLD frame: [x, y, sin(theta), cos(theta)]
-        # self.robot_pose_mlp = nn.Sequential(
-        #     nn.Linear(4, D),
-        #     nn.GELU(),
-        #     nn.Linear(D, D)
-        # )
 
         self.blocks = nn.ModuleList([
-            DiTBlock(D, num_heads, dropout, mlp_ratio) for _ in range(num_layers)
+            DiTBlock(D, num_heads, dropout, mlp_ratio, use_static_cross_attn=not no_scene_encoder)
+            for _ in range(num_layers)
         ])
 
         self.phase_A_final_layer = FinalLayer(D, robot_pose_dim)
         self.phase_B_final_layer = FinalLayer(D, box_pose_dim)
 
         # scene token group sizes for attention logging.
-        # Both encoders produce (map_size/8)^2 tokens by design (movable=/8,
-        # static patch_size=8). Assert they match.
+        # Static now lives in its own cross-attn (logged via _last_static_attn_weights),
+        # so scene_group_slices only covers the combined scene (box_pose + movable_patches).
         if not no_scene_encoder:
             n_movable = self.scene_encoder.movable_encoder.pos_embed.shape[1]
             n_static = self.scene_encoder.static_encoder.pos_embed.shape[1]
-            assert n_movable == n_static, (
-                f"movable ({n_movable}) and static ({n_static}) token counts diverged — "
-                f"check patch_size matches SegmentedMapEncoder's /8 downsampling."
-            )
-            n_patches = n_movable
             self.scene_group_slices = {
                 'box_pose': slice(0, N_boxes),
-                'movable_patches': slice(N_boxes, N_boxes + n_patches),
-                'static_patches': slice(N_boxes + n_patches, N_boxes + 2 * n_patches),
+                'movable_patches': slice(N_boxes, N_boxes + n_movable),
             }
-            self.n_map_patches_per_side = int(n_patches ** 0.5)
+            self.n_movable_per_side = int(n_movable ** 0.5)
+            self.n_static_per_side = int(n_static ** 0.5)
+            # backward-compat alias used by older log_cross_attention callers
+            self.n_map_patches_per_side = self.n_movable_per_side
         else:
             n_patches = self.movable_encoder.pos_embed.shape[1]
             self.scene_group_slices = {
                 'movable_patches': slice(0, n_patches),
             }
-            self.n_map_patches_per_side = int(n_patches ** 0.5)
+            self.n_movable_per_side = int(n_patches ** 0.5)
+            self.n_static_per_side = 0
+            self.n_map_patches_per_side = self.n_movable_per_side
 
         self._init_weights()
 
@@ -763,20 +672,24 @@ class CausalTrajDecoder(nn.Module):
     
     def encoder_scene(self, other_box_poses, static_map, movable_map, box_mask):
         """
-        Encode once, share across both phase.
-        When no_scene_encoder=True, only the movable occupancy map is encoded
+        Encode once, share across both phases. Returns a dict:
+            - "static": (B, N_static, D) or None
+            - "scene":  (B, N_boxes + N_movable, D) or (B, N_movable, D) when no_scene_encoder
+            - "scene_kpm": matching bool mask, True=valid
+        When no_scene_encoder=True, only the movable occupancy map is encoded and
+        static is None (no static cross-attn will fire downstream).
         """
         if self.no_scene_encoder:
             scene_tokens = self.movable_encoder(movable_map)
             scene_kpm = torch.ones(
                 scene_tokens.shape[:2], dtype=torch.bool, device=scene_tokens.device
             )
-            return scene_tokens, scene_kpm
+            return {"static": None, "scene": scene_tokens, "scene_kpm": scene_kpm}
 
         return self.scene_encoder(other_box_poses, static_map, movable_map, box_mask)
 
     def forward_phase(self, active_window, diffusion_t, skill_token, goal_pos,
-                      target_pose, robot_pose, scene_tokens, scene_kpm, phase : str, robot_window=None):
+                      target_pose, robot_pose, scene_dict, phase : str, robot_window=None):
         """
         this is a single phase of the diffusion process
 
@@ -788,7 +701,7 @@ class CausalTrajDecoder(nn.Module):
                 - NOTE: pose_dim varies here. xy is in obs-step robot frame.
             - goal_pos: (B, goal_dim) -> WORLD-frame goal from the GTSP planner for the skill
                                           (both robot and target object share this in common)
-            - scene_tokens: (B, N_scene, D) -> same for both phases
+            - scene_dict: dict with "static", "scene", "scene_kpm" (from encoder_scene)
             - phase: "A" for robot and "B" for object
             - robot_window: (B, T, pose_dim) -> FOR PHASE B ONLY, this is the denoised robot full window (w/ past history)
 
@@ -808,7 +721,7 @@ class CausalTrajDecoder(nn.Module):
             box = active_window.unsqueeze(2)
             box = self.box_proj(box)
             x = torch.cat([robot, box], dim=2)
-        
+
         x = x + self.temporal_pos_emb
 
         if phase == "B":
@@ -819,16 +732,16 @@ class CausalTrajDecoder(nn.Module):
             x = x + self.phase_embed.weight[0]
         else:
             x = x + self.phase_embed.weight[1]
-        
-        # cross attn w/ scene
-        cross_scene = scene_tokens
 
-        # ! ignore this, was a bad idea -> not all the robot timesteps should be used in attn cuz timestep 20 doesn't affter box at timestep 4  
-        # ! but may bring back if it somehow performs better 
-        # if phase == "B":
-        #     # robot_tokens = self.robot_traj_to_cross(robot_window)  # (B, T, D)
-        #     # ! should be fine in this case since objs in scene should remain static 
-        #     cross_scene = torch.cat([scene_tokens, robot_tokens], dim=1)  # (B, T + N_scene, D)
+        # split scene_dict for the two cross-attns
+        if scene_dict is None:
+            static_c = None
+            scene_c = None
+            scene_kpm = None
+        else:
+            static_c = scene_dict.get("static")
+            scene_c = scene_dict.get("scene")
+            scene_kpm = scene_dict.get("scene_kpm")
 
         box_rf = self.to_robot_frame(target_pose[..., :2], robot_pose[..., :2], robot_pose[..., 2])
         # goal_pos_rf = self.to_robot_frame(goal_pos, robot_pose[..., :2], robot_pose[..., 2])
@@ -837,40 +750,25 @@ class CausalTrajDecoder(nn.Module):
         disp_vec_rf = self.to_robot_frame(disp_vec, torch.zeros_like(disp_vec), robot_pose[..., 2])
         dist = disp_vec_rf.norm(dim=-1, keepdim=True) + 1e-7  # in case its small
         disp_vec_rf_unit = disp_vec_rf / dist
-        # print(f"Skill token is {skill_token}")
-        # print(f"Disp vec: {disp_vec_rf}")
-        # print(f"dist: {dist}")
         # OLD: appr_feat = torch.cat([box_rf, disp_vec_rf_unit, dist], dim=-1)
 
         # build 2 tokens for approaching the box feature
         # Token 0 = box position (where the box is, robot frame)
         # Token 1 = push direction (where the box is going, robot frame, unit vector)
-        # dist stays in adaLN cuz it's a scalar so no spatial components to attend to 
+        # dist stays in adaLN cuz it's a scalar so no spatial components to attend to
         box_tok = self.box_token_proj(box_rf).unsqueeze(1)
         dir_tok = self.dir_token_proj(disp_vec_rf_unit).unsqueeze(1)
         appr_tok = torch.cat([box_tok, dir_tok], dim=1)  # (B, 2, D)
 
-        # robot_pose_4d = torch.stack([
-        #     robot_pose[..., 0],
-        #     robot_pose[..., 1],
-        #     torch.sin(robot_pose[..., 2]),
-        #     torch.cos(robot_pose[..., 2]),
-        # ], dim=-1)
-
-        # OLD: adaLn global cond -> 5D geom_mlp(appr_feat)
-        # y = self.cond_fusion(
-        #     torch.cat([self.skill_embed(skill_token), self.t_embedder(diffusion_t), self.geom_mlp(appr_feat)], dim=-1)
-        #     # + self.goal_mlp(goal_pose_rf) + self.target_pose_mlp(box_rf)
-        # )
-
-        # adaLN cond is now skill + t + dist
+        # adaLN cond is skill + t + dist
         y = self.cond_fusion(
             torch.cat([self.skill_embed(skill_token), self.t_embedder(diffusion_t), self.dist_mlp(dist)], dim=-1)
         )
 
         spatial_mask = self._spatial_mask(phase=phase, device=device)
         for block in self.blocks:
-            x = block(x, y, cross_c=cross_scene, spatial_mask=spatial_mask, scene_kpm=scene_kpm,
+            x = block(x, y, static_c=static_c, scene_c=scene_c,
+                      spatial_mask=spatial_mask, scene_kpm=scene_kpm,
                       appr_tokens=appr_tok)
 
         # extract obj or robot output 
@@ -901,23 +799,30 @@ class CausalTrajDecoder(nn.Module):
         """
         B, T = robot_window.shape[:2]
 
-        scene_tokens, scene_kpm = self.encoder_scene(other_box_poses, static_map, movable_map, box_mask)
+        scene_dict = self.encoder_scene(other_box_poses, static_map, movable_map, box_mask)
 
         robot_eps = self.forward_phase(
             robot_window, diffusion_t, skill_token, goal_pose,
-            target_pose, robot_pose, scene_tokens, scene_kpm, phase="A"
+            target_pose, robot_pose, scene_dict, phase="A"
         )
+
+        # Pin attention logging to Phase A: Phase A's stashed weights live in
+        # block._last_*_attn_weights now; disable _log_attn before Phase B runs
+        # so it doesn't overwrite them. The train loop re-enables next epoch.
+        for block in self.blocks:
+            block._log_attn = False
 
         # skip phase B for non pushBoxToGoal -> object is stationary
         object_eps = torch.zeros(B, T, self.box_pose_dim, device=robot_eps.device)
         pb_mask = skill_token == 1  # samples that need phase B
         if pb_mask.any():
             idx = pb_mask.nonzero(as_tuple=True)[0]
-            scene_tokens_b = None if scene_tokens is None else scene_tokens[idx]
-            scene_kpm_b = None if scene_kpm is None else scene_kpm[idx]
+            scene_dict_b = None if scene_dict is None else {
+                k: (None if v is None else v[idx]) for k, v in scene_dict.items()
+            }
             object_eps[idx] = self.forward_phase(
                 obj_window[idx], diffusion_t[idx], skill_token[idx], goal_pose[idx],
-                target_pose[idx], robot_pose[idx], scene_tokens_b, scene_kpm_b, phase="B",
+                target_pose[idx], robot_pose[idx], scene_dict_b, phase="B",
                 robot_window=robot_window_for_phase_b[idx]
             ).to(object_eps.dtype)
 
@@ -927,48 +832,88 @@ class CausalTrajDecoder(nn.Module):
 def log_cross_attention(model, writer, epoch: int):
     """
     Log cross-attention diagnostics (entropy, per-group mass, spatial heatmaps)
-    from DiTBlock._last_attn_weights to tensorboard.
-    Call after one forward pass with _log_attn=True on all blocks.
+    to tensorboard. Call after one forward pass with _log_attn=True on all blocks.
 
-    NOTE: logged weights come from whichever phase ran last in the forward pass
-    (Phase B for PushBoxToGoal batches, Phase A for NavigateTo-only batches).
+    Logs three separate cross-attns:
+      - static       (own budget, runs first)  -> _last_static_attn_weights
+      - scene        (box_pose + movable)      -> _last_attn_weights
+      - approach     (box_tok, dir_tok)        -> _last_appr_attn_weights
+
+    Logged weights are from Phase A only — CausalTrajDecoder.forward disables
+    _log_attn after Phase A so Phase B doesn't overwrite the buffers.
     """
     import matplotlib.pyplot as plt
 
     group_slices = model.scene_group_slices
-    patch_side = model.n_map_patches_per_side
+    movable_side = model.n_movable_per_side
+    static_side = model.n_static_per_side
 
-    # spatial heatmap from last block, sample 0 (before freeing weights)
-    last_aw = model.blocks[-1]._last_attn_weights
-    if last_aw is not None:
-        # last_aw[0]: (H, T_q, N_scene) -> average over heads and query tokens
-        aw0 = last_aw[0].float().mean(dim=(0, 1))  # (N_scene,)
-        for tag, key in [("attn/spatial/movable", 'movable_patches'),
-                         ("attn/spatial/static", 'static_patches')]:
-            if key not in group_slices:
-                continue
-            hm = aw0[group_slices[key]].reshape(patch_side, patch_side).cpu().numpy()
+    # ---- static cross-attn (own budget) ----
+    last_static = model.blocks[-1]._last_static_attn_weights
+    if last_static is not None and static_side > 0:
+        aw0 = last_static[0].float().mean(dim=(0, 1))  # (N_static,)
+        hm = aw0.reshape(static_side, static_side).cpu().numpy()
+        fig, ax = plt.subplots(figsize=(4, 4))
+        ax.imshow(hm, cmap='viridis')
+        ax.set_title('static (own attn)')
+        ax.axis('off')
+        writer.add_figure("attn/spatial/static", fig, epoch)
+        plt.close(fig)
+
+    for i, block in enumerate(model.blocks):
+        sw = block._last_static_attn_weights  # (B, H, T_q, N_static)
+        if sw is None:
+            continue
+        sw = sw.float()
+        p = sw.clamp(min=1e-10)
+        entropy = -(p * p.log()).sum(-1).mean()
+        writer.add_scalar(f"attn/static/block_{i}/entropy", entropy.item(), epoch)
+        block._last_static_attn_weights = None
+
+    # ---- scene cross-attn (box_pose + movable_patches) ----
+    last_scene = model.blocks[-1]._last_attn_weights
+    if last_scene is not None:
+        aw0 = last_scene[0].float().mean(dim=(0, 1))  # (N_boxes + N_movable,)
+        if 'movable_patches' in group_slices:
+            hm = aw0[group_slices['movable_patches']].reshape(movable_side, movable_side).cpu().numpy()
             fig, ax = plt.subplots(figsize=(4, 4))
             ax.imshow(hm, cmap='viridis')
-            ax.set_title(tag.split("/")[-1])
+            ax.set_title('movable')
             ax.axis('off')
-            writer.add_figure(tag, fig, epoch)
+            writer.add_figure("attn/spatial/movable", fig, epoch)
             plt.close(fig)
 
     for i, block in enumerate(model.blocks):
-        aw = block._last_attn_weights  # (B, H, T_q, N_scene)
+        aw = block._last_attn_weights  # (B, H, T_q, N_boxes + N_movable)
         if aw is None:
             continue
         aw = aw.float()
 
-        # entropy: H = -sum_j p_j log(p_j), averaged over B, H, T_q
         p = aw.clamp(min=1e-10)
         entropy = -(p * p.log()).sum(-1).mean()
         writer.add_scalar(f"attn/entropy/block_{i}", entropy.item(), epoch)
 
-        # per-group attention mass
         for name, s in group_slices.items():
             mass = aw[..., s].sum(-1).mean()
             writer.add_scalar(f"attn/mass/block_{i}/{name}", mass.item(), epoch)
 
-        block._last_attn_weights = None  # free memory
+        block._last_attn_weights = None
+
+    # ---- approach cross-attn (2 tokens: 0=box position, 1=push direction) ----
+    # Watches for collapse onto one token, which would mean the other carries no signal
+    for i, block in enumerate(model.blocks):
+        appr_w = block._last_appr_attn_weights  # (B, H, T_q, 2)
+        if appr_w is None:
+            continue
+        appr_w = appr_w.float()
+
+        box_mass = appr_w[..., 0].mean()
+        dir_mass = appr_w[..., 1].mean()
+        p = appr_w.clamp(min=1e-10)
+        entropy = -(p * p.log()).sum(-1).mean()
+
+        writer.add_scalar(f"attn/appr/block_{i}/box_tok_mass", box_mass.item(), epoch)
+        writer.add_scalar(f"attn/appr/block_{i}/dir_tok_mass", dir_mass.item(), epoch)
+        writer.add_scalar(f"attn/appr/block_{i}/entropy", entropy.item(), epoch)
+
+        block._last_appr_attn_weights = None

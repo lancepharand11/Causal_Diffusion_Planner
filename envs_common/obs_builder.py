@@ -5,6 +5,7 @@ import pymunk
 import torch
 from collections import deque
 from einops import rearrange
+from scipy.ndimage import distance_transform_edt
 
 
 class ObsBuilder:
@@ -24,7 +25,7 @@ class ObsBuilder:
         target_history: (1, To, 2) [x, y] in obs-step robot frame
         goal_pose: (1, 2) [x, y] in WORLD frame
         movable_positions: (1, K, To, 2) [x, y] in obs-step robot frame, K nearest non-target boxes
-        static_map: (1, 1, H, W) binary occ
+        static_map: (1, 2, H, W) [binary occ, normalized EDT]; falls back to (1, 1, H, W) if robot_radius is not provided
         movable_map: (1, C, H, W) -> C=3 segmented if goal_half_extent set, else C=1 binary
         box_mask: (1, K) bool. tells which boxes in movable positions is real
         skill_token: (1,) long
@@ -52,11 +53,18 @@ class ObsBuilder:
         self.dilate_static = dilate_static
         self.goal_half_extent = float(goal_half_extent) if goal_half_extent is not None else None
 
-        # dilation kernel for c-space inflation of static obstacles 
+        # robot radius in pixels — needed for EDT normalization on the static map
+        # (must match the dataset's clip_dist so train/test stats are aligned).
+        self.robot_radius_px = (
+            max(1, int(round(robot_radius * self.occ_ppm)))
+            if robot_radius is not None else None
+        )
+
+        # dilation kernel for c-space inflation of static obstacles
         if dilate_static and robot_radius is not None:
             from scipy.ndimage import binary_dilation
             self._binary_dilation = binary_dilation
-            kernel_px = max(1, int(round(robot_radius * self.occ_ppm)))
+            kernel_px = self.robot_radius_px
             y, x = np.ogrid[-kernel_px:kernel_px + 1, -kernel_px:kernel_px + 1]
             self._dilate_kernel = (x**2 + y**2 <= kernel_px**2)
         else:
@@ -347,12 +355,22 @@ class ObsBuilder:
             movable_map_t = movable_map_t.unsqueeze(0)  # (1, H, W)
         movable_map_t = movable_map_t.unsqueeze(0)  # (1, C, H, W)
 
+        # static_map: stack [occupancy, normalized EDT] -> (2, H, W) to match dataset.py
+        static_occ = static_map.astype(np.float32)
+        if self.robot_radius_px is not None:
+            free = (static_occ == 0)
+            edt = distance_transform_edt(free).astype(np.float32)
+            edt = np.clip(edt / (3.0 * self.robot_radius_px), 0.0, 1.0)
+            static_2ch = np.stack([static_occ, edt], axis=0)  # (2, H, W)
+        else:
+            static_2ch = static_occ[np.newaxis]  # (1, H, W) legacy path
+
         obs = {
             'robot_history': torch.from_numpy(robot_hist).unsqueeze(0).to(dev),
             'target_history': torch.from_numpy(target_hist).unsqueeze(0).to(dev),
             'goal_pose': torch.from_numpy(goal_pos_arr).unsqueeze(0).to(dev),
             'movable_positions': torch.from_numpy(movable_pos).unsqueeze(0).float().to(dev),
-            'static_map': torch.from_numpy(static_map).float().unsqueeze(0).unsqueeze(0).to(dev),
+            'static_map': torch.from_numpy(static_2ch).float().unsqueeze(0).to(dev),
             'movable_map': movable_map_t,
             'box_mask': torch.from_numpy(box_mask_arr).unsqueeze(0).to(dev),
             'skill_token': torch.tensor([skill_token_int], dtype=torch.long, device=dev),

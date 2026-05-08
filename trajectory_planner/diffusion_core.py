@@ -45,10 +45,10 @@ class ModelConfig:
     n_future_steps: int = 6
     # scene encoding
     k_nearest: int = 5
-    static_map_n_channels: int = 1
+    static_map_n_channels: int = 2
     movable_map_n_channels: int = 3
     map_size: int = 128  # pixels
-    no_scene_encoder: bool = True
+    no_scene_encoder: bool = False
     # pose dims
     robot_pose_dim: int = 4
     box_pose_dim: int = 2
@@ -74,7 +74,7 @@ class TrainConfig:
     val_every: int = 10
     val_ratio: float = 0.15
     seed: int = 42
-    pin_memory: bool = False  # ! may need to set as False for datasets > 1000 episodes
+    pin_memory: bool = True  # ! may need to set as False for datasets > 1000 episodes
 
     # env yaml -> geometry for the segmented movable map (needs robot vertices, box size, occ map dims)
     # ! IMP: Required for the 3 channel segmented movable map
@@ -150,10 +150,10 @@ class DiffusionPlannerBase:
         self.no_scene_encoder = model_cfg.no_scene_encoder
 
         self.guidance_scale = eval_cfg.guidance_scale
-        self.grad_max_norm = eval_cfg.grad_max_norm
         self.ddim_eta = eval_cfg.ddim_eta
         self.num_inference_steps = eval_cfg.num_inference_steps
         self.seed = eval_cfg.seed
+        self.debug = getattr(eval_cfg, "debug", False)
 
         # phase_a_only is a training-only flag; train_diffusion sets it from TrainConfig.
         # default False so inference works without ever touching it.
@@ -227,6 +227,11 @@ class DiffusionPlannerBase:
         filtered = {k: v for k, v in mc_dict.items() if k in known}
         model_cfg = ModelConfig(**filtered)
 
+        # eval-time override: lets legacy checkpoints (no no_scene_encoder field saved)
+        # specify the architecture explicitly without retraining
+        if getattr(eval_cfg, "no_scene_encoder", None) is not None:
+            model_cfg.no_scene_encoder = eval_cfg.no_scene_encoder
+
         policy = cls(model_cfg=model_cfg, eval_cfg=eval_cfg)
 
         # for DDP training, there's a wrapper module. prefix to remove
@@ -285,23 +290,40 @@ class DiffusionPlannerBase:
                        goal_pose: torch.Tensor,
                        target_pose: torch.Tensor,
                        robot_pose: torch.Tensor,
-                       scene_tokens,
-                       scene_kpm,
+                       scene_dict,
                        robot_window: torch.Tensor = None,  # required for phase "B"
                        ):
         """Single Phase A or Phase B noise prediction wrapped in autocast."""
         with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype):
             return model.forward_phase(
                 traj_window, t_batch, skill_token, goal_pose,
-                target_pose, robot_pose, scene_tokens, scene_kpm, phase=phase,
+                target_pose, robot_pose, scene_dict, phase=phase,
                 robot_window=robot_window,
             )
 
-    def _clip_grad_per_sample(self, grad: torch.Tensor) -> torch.Tensor:
-        """Per-sample L2-norm clip of a (B, Tp, D) gradient."""
-        B = grad.shape[0]
-        gn = grad.reshape(B, -1).norm(dim=-1, keepdim=True).reshape(B, 1, 1)
-        return grad * torch.clamp(self.grad_max_norm / (gn + 1e-8), max=1.0)
+    # def _clip_grad_per_sample(self, grad: torch.Tensor) -> torch.Tensor:
+    #     """Per-sample L2-norm clip of a (B, Tp, D) gradient."""
+    #     B = grad.shape[0]
+    #     gn = grad.reshape(B, -1).norm(dim=-1, keepdim=True).reshape(B, 1, 1)
+    #     return grad * torch.clamp(self.grad_max_norm / (gn + 1e-8), max=1.0)
+
+    def _print_per_term_grads(self, term_costs: dict, leaf: torch.Tensor, tag: str = ""):
+        """
+        Debug helper: per-term gradient norm contribution. Runs autograd.grad once
+        per term against `leaf` (typically robot_future) so we can see which cost
+        is producing how much of the update.
+
+        ! IMP: uses retain_graph=True so the final cost.backward still works after.
+        """
+        B = leaf.shape[0]
+        for name, tc in term_costs.items():
+            if not tc.requires_grad:
+                print(f"  [grad-diag]{tag} {name}: cost={tc.item():.5f} |grad|=n/a (no grad_fn)")
+                continue
+            tg = torch.autograd.grad(tc, leaf, retain_graph=True, allow_unused=True)[0]
+            gn = 0.0 if tg is None else tg.reshape(B, -1).norm(dim=-1).mean().item()
+            print(f"  [grad-diag]{tag} {name}: cost={tc.item():.5f} |grad|={gn:.5f}")
+
     
     # def _anchor_first_waypoint(self,
     #                        noisy_future: torch.Tensor,
@@ -337,8 +359,7 @@ class DiffusionPlannerBase:
                              goal_pose: torch.Tensor,
                              target_pose: torch.Tensor,
                              robot_pose: torch.Tensor,
-                             scene_tokens,
-                             scene_kpm,
+                             scene_dict,
                              generator=None,
                              ) -> torch.Tensor:
         """
@@ -359,7 +380,7 @@ class DiffusionPlannerBase:
             with torch.no_grad():
                 object_eps_full = self._phase_forward(
                     model, "B", object_window, t_batch, skill_token, goal_pose,
-                    target_pose, robot_pose, scene_tokens, scene_kpm,
+                    target_pose, robot_pose, scene_dict,
                     robot_window=robot_clean_window,
                 )
 
@@ -510,26 +531,31 @@ class DiffusionPlannerBase:
 
         horizon = self.horizon
 
-        # load env yaml for movable map geometry 
+        # load env yaml for movable map geometry
         # ! if not given falls back to the old binary movable map from the zarr
         robot_body_polys = None
         box_half_extent = None
         occ_size = None
         local_map_width = None
+        robot_radius_px = None
         if cfg.env_config_path is not None:
             import yaml
             with open(cfg.env_config_path, 'r') as f:
                 env_cfg = yaml.safe_load(f)
-            
+
             robot_body_polys = [env_cfg['robot']['vertices']]
             robot_body_polys.extend(env_cfg['robot']['wheel_vertices'])
             robot_body_polys.append(env_cfg['robot']['front_bumper_vertices'])
             box_half_extent = float(env_cfg['box']['length']) / 2.0
             occ_size = int(env_cfg['occ']['local_map_pixel_width'])
             local_map_width = float(env_cfg['occ']['local_map_width'])
+            # match collector: robot radius = bumper_width / 2, in pixels
+            occ_ppm = occ_size / local_map_width
+            robot_radius_px = max(1, int(round(float(env_cfg['robot']['bumper_width']) / 2.0 * occ_ppm)))
 
         train_ds = Dataset(
             cfg.zarr_path,
+            robot_radius_px=robot_radius_px,
             horizon=horizon,
             n_obs=self.n_obs_steps,
             k_nearest=self.k_nearest,

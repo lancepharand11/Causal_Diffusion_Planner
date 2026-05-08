@@ -1,5 +1,6 @@
 import math
 import os
+import random
 
 import gymnasium as gym
 import numpy as np
@@ -11,8 +12,9 @@ from scipy.ndimage import distance_transform_edt, rotate as rotate_image
 from skimage.morphology import disk as sk_disk, binary_dilation as sk_binary_dilation
 from scipy.optimize import linear_sum_assignment
 import spfa
+import skills.types
 
-from envs_training.training_offline_methods.env import BoxPushTrainingEnv, COL_WALL
+from envs_training.training_offline_methods.env import BoxPushTrainingEnv, COL_BOX, COL_WALL
 
 R = lambda theta: np.array(
     [[np.cos(theta), -np.sin(theta)],
@@ -145,6 +147,82 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
             # print("wall hit")
         return super()._prevent_boundary_intersection(arbiter, space, data)
 
+    def _spawn_boxes(self):
+        """
+        Override parent spawn to also reject any candidate that lands inside
+        (or partially inside) a goal square. Parent uses radial separation against
+        goal centers but goals are AABB squares whose half-side scales with
+        self.goal_tolerance -> early in the curriculum (large tol) a box could
+        spawn inside a goal and trigger an unearned placement reward.
+        """
+        n = len(self.goal_slots)
+        self.box_shapes = []
+        self.box_bodies = []
+
+        hw = self.env_width / 2 - self.box_margin
+        hh = self.env_height / 2 - self.box_margin
+
+        # radial sep occupants (robot + already-placed boxes accumulated in loop)
+        occupied = []
+        if self._robot is not None:
+            occupied.append(tuple(self._robot.position))
+
+        half_l = self.box_length / 2
+        half_w = self.box_width / 2
+        box_verts = [(-half_l, -half_w), (half_l, -half_w),
+                     (half_l, half_w), (-half_l, half_w)]
+
+        min_sep = max(self.box_length, self.box_width) * 1.8
+
+        # AABB clearance vs goal squares: chebyshev dist between centers must
+        # exceed box_half + goal_half_side so the box stays fully outside the goal
+        box_half = max(self.box_length, self.box_width) / 2
+        goal_half_side = box_half + self.goal_tolerance
+        goal_clearance = box_half + goal_half_side + 0.01
+
+        placed = 0
+        attempts = 0
+        while placed < n and attempts < 5000:
+            attempts += 1
+            bx = random.uniform(-hw, hw)
+            by = random.uniform(-hh, hh)
+
+            if self._static_obs_bounds is not None:
+                sx0, sy0, sx1, sy1 = self._static_obs_bounds
+                m = max(self.box_length, self.box_width) / 2 + 0.5
+                if sx0 - m < bx < sx1 + m and sy0 - m < by < sy1 + m:
+                    continue
+
+            if any(math.hypot(bx - ox, by - oy) < min_sep for ox, oy in occupied):
+                continue
+
+            if any(abs(bx - g["position"][0]) < goal_clearance
+                   and abs(by - g["position"][1]) < goal_clearance
+                   for g in self.goal_slots):
+                continue
+
+            body = pymunk.Body(body_type=pymunk.Body.DYNAMIC)
+            body.position = (bx, by)
+            body.angle = 0.0
+            shape = pymunk.Poly(body, box_verts)
+            shape.density = self.box_density
+            shape.elasticity = 0.01
+            shape.friction = 1.0
+            shape.collision_type = COL_BOX
+            shape.color = self.box_color
+            shape.label = "box"
+            shape.idx = placed
+            self.space.add(body, shape)
+
+            self.box_shapes.append(shape)
+            self.box_bodies.append(body)
+            self.register_object(
+                f"box_{placed}", skills.types.BoxType, body, True,
+                self.box_color, (self.box_length, self.box_width),
+            )
+            occupied.append((bx, by))
+            placed += 1
+
     def _check_placed_box_integrity(self):
         """
         Overrides super class behavior instead does:
@@ -177,12 +255,19 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
         body = self.box_bodies[self.current_box_idx]
         gx, gy = self.goal_slots[self.current_goal_idx]["position"]
         bx, by = body.position.x, body.position.y
+        rx, ry = self._robot.position.x, self._robot.position.y
+        
         phi = -math.hypot(bx - gx, by - gy)
 
         # when box is in goal AND robot in contact -> penalize to teach disengage
         in_zone = abs(bx - gx) < self.goal_tolerance and abs(by - gy) < self.goal_tolerance
-        if in_zone and self._in_contact_w_robot(body):
-            phi -= 0.2
+        robot_dist = math.hypot(rx - bx, ry - by)
+        if in_zone: 
+            if robot_dist < self.disengage_radius:
+                phi -= 0.2
+        else:
+            # box not in zone, robot may need to get closer to the box
+            phi -= 0.5 * robot_dist
 
         return phi
     

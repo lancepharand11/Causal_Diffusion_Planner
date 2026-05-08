@@ -21,5 +21,9 @@ goals:
   - [ 0.06, -0.40]
 
 static_obstacles:
-  - position: [0.0, 0.0]
-    dims: [0.20, 0.20]
+  - position: [0.0, 0.35]
+    dims: [0.10, 0.65]
+
+# upper bound on outer plan-step iterations in evaluate() before forcing a timeout.
+# each plan step = one diffusion replan + executing all Tp waypoints.
+max_plan_steps: 150

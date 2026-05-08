@@ -199,9 +199,12 @@ def main():
     box_half_extent = float(env_cfg['box']['length']) / 2.0
     occ_size = int(env_cfg['occ']['local_map_pixel_width'])
     local_map_width = float(env_cfg['occ']['local_map_width'])
+    occ_ppm = occ_size / local_map_width
+    robot_radius_px = max(1, int(round(float(env_cfg['robot']['bumper_width']) / 2.0 * occ_ppm)))
 
     train_ds = Dataset(
         zarr_path=args.zarr,
+        robot_radius_px=robot_radius_px,
         n_obs=n_obs,
         horizon=horizon,
         k_nearest=k_nearest,

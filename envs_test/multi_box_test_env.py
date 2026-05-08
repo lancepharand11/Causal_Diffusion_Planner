@@ -32,7 +32,6 @@ R = lambda theta: np.array(
 
 class MultiBoxTestEnv(BaseEnv):
     """
-    # ! Update
     Multi-box test environment base class and shared evaluation loop.
 
     All test environments inherit this and only override class-level configuration:
@@ -61,7 +60,8 @@ class MultiBoxTestEnv(BaseEnv):
 
     def __init__(self, base_cfg_path=None, test_cfg_path=None,
                  goal_tolerance=None, render_on=True,
-                 assignment_strategy="greedy"):
+                 assignment_strategy="greedy",
+                 debug_plot_no_guidance=False):
         super().__init__()
 
         # load base config (arena, robot, box, sim) from training
@@ -103,11 +103,19 @@ class MultiBoxTestEnv(BaseEnv):
         self.goal_positions = [tuple(g) for g in self.test_cfg["goals"]]
         self.n_goals = len(self.goal_positions)
         self.static_obstacle_specs = self.test_cfg.get("static_obstacles") or []
+        # per-env timeout for the outer plan-step loop; falls back to 600 if the
+        # test yaml hasn't set it
+        self.max_plan_steps = int(self.test_cfg.get("max_plan_steps", 600))
 
         if assignment_strategy not in self.VALID_STRATEGIES:
             raise ValueError(f"Unknown assignment_strategy: {assignment_strategy}. "
                              f"Must be one of {self.VALID_STRATEGIES}")
         self.assignment_strategy = assignment_strategy
+
+        # debug-only: when True (and apply_guidance is on at the call site), the
+        # eval loop also samples a no-guidance trajectory and stashes it on
+        # self.debug_no_guidance_path so it can be drawn for reference. Never executed.
+        self.debug_plot_no_guidance = debug_plot_no_guidance
 
         self.physics_dt = self.cfg["sim"]["physics_dt"]
         self.obs_dt = self.cfg["sim"]["obs_dt"]
@@ -145,7 +153,12 @@ class MultiBoxTestEnv(BaseEnv):
         self.current_goal_idx = None
         self.current_skill = None
         self.planned_path = None
+        # debug-only reference path (no-guidance sample); not executed
+        self.debug_no_guidance_path = None
         self.episode_discard = False
+        # set by mark_box_placed (e.g. via auto-check inside step()) to signal the
+        # test loop to abandon the current plan and replan with updated state
+        self.replan_now = False
 
         if not pygame.get_init():
             pygame.init()
@@ -195,7 +208,7 @@ class MultiBoxTestEnv(BaseEnv):
 
         for i, verts in enumerate(wall_specs):
             body = pymunk.Body(body_type=pymunk.Body.STATIC)
-            shape = pymunk.Poly(body, verts, radius=0.1)
+            shape = pymunk.Poly(body, verts, radius=0.005)
             shape.elasticity = 0.01
             shape.friction = 1.0
             shape.collision_type = COL_WALL
@@ -217,7 +230,7 @@ class MultiBoxTestEnv(BaseEnv):
                 (cx + sw / 2, cy + sh / 2), (cx - sw / 2, cy + sh / 2),
             ]
             body = pymunk.Body(body_type=pymunk.Body.STATIC)
-            shape = pymunk.Poly(body, verts, radius=0.1)
+            shape = pymunk.Poly(body, verts, radius=0.005)
             shape.elasticity = 0.01
             shape.friction = 1.0
             shape.collision_type = COL_WALL
@@ -427,6 +440,15 @@ class MultiBoxTestEnv(BaseEnv):
         self.placed_boxes.add(box_idx)
         self.filled_goals.add(goal_idx)
         self.placed_box_poses[box_idx] = (body.position.x, body.position.y, body.angle)
+        # parity w/ training env: clear current target so step()'s auto-check
+        # doesn't keep firing on this index until the test loop assigns next
+        if box_idx == self.current_box_idx:
+            self.current_box_idx = None
+            self.current_goal_idx = None
+            self.current_skill = None
+        # signal the test loop: abandon current (now-stale) plan and replan with
+        # updated static_map (this box is now an obstacle, not movable)
+        self.replan_now = True
 
     def _freeze_placed_boxes(self):
         """Zero velocity of placed boxes so they stay -> just in case"""
@@ -438,7 +460,8 @@ class MultiBoxTestEnv(BaseEnv):
     def check_placed_box_integrity(self):
         """
         Detect if any placed box was disturbed -> flag episode for discard.
-        Checks both position drift and robot contact.
+        Checks position drift, robot contact, and box-on-box contact (another
+        box pushed into a placed box).
         returns: True if discard triggered
         """
         for idx, (px, py, pa) in self.placed_box_poses.items():
@@ -449,8 +472,25 @@ class MultiBoxTestEnv(BaseEnv):
             if self._in_contact_w_robot(b):
                 self.episode_discard = True
                 return True
-        
+            if self._placed_box_hit_by_other_box(b):
+                self.episode_discard = True
+                return True
+
         return False
+
+    def _placed_box_hit_by_other_box(self, placed_body):
+        """True if any other box is in contact with this placed box."""
+        in_contact = [False]
+
+        def check(arbiter):
+            for shape in arbiter.shapes:
+                if shape.body is placed_body:
+                    continue
+                if getattr(shape, "collision_type", None) == COL_BOX:
+                    in_contact[0] = True
+
+        placed_body.each_arbiter(check)
+        return in_contact[0]
 
     def reset(self, seed=None, options=None):
         self._clear_registries()
@@ -465,7 +505,9 @@ class MultiBoxTestEnv(BaseEnv):
         self.current_goal_idx = None
         self.current_skill = None
         self.planned_path = None
+        self.debug_no_guidance_path = None
         self.episode_discard = False
+        self.replan_now = False
 
         if seed is not None:
             random.seed(seed)
@@ -534,6 +576,14 @@ class MultiBoxTestEnv(BaseEnv):
 
         if not self.episode_discard and self.placed_boxes:
             self.check_placed_box_integrity()
+
+        # parity w/ training env: auto-check placement on the current target every step
+        # (the outer test loop also checks at segment end, but that's a sparse window)
+        if (self.current_box_idx is not None
+                and self.current_goal_idx is not None
+                and self.current_box_idx not in self.placed_boxes):
+            if self.check_box_at_goal(self.current_box_idx, self.current_goal_idx):
+                self.mark_box_placed(self.current_box_idx, self.current_goal_idx)
 
         state = self.get_world_state()
         info = {"step": self.step_count, "discard": self.episode_discard}
@@ -655,10 +705,17 @@ class MultiBoxTestEnv(BaseEnv):
             pygame.draw.polygon(self.renderer.window, color, pts)
 
     def _draw_planned_path(self):
+        # debug reference (no-guidance sample) drawn underneath in green
+        if (self.debug_no_guidance_path is not None
+                and len(self.debug_no_guidance_path) >= 2):
+            ref_pts = [self.renderer.to_pygame((p[0], p[1]))
+                       for p in self.debug_no_guidance_path]
+            pygame.draw.lines(self.renderer.window, (0, 180, 0), False, ref_pts, 2)
+
         if self.planned_path is None or len(self.planned_path) < 2:
             return
         pts = [self.renderer.to_pygame((p[0], p[1])) for p in self.planned_path]
-        pygame.draw.lines(self.renderer.window, (255, 140, 0), False, pts, 2)
+        pygame.draw.lines(self.renderer.window, (160, 60, 200), False, pts, 2)
 
     def _draw_hud(self):
         font = pygame.font.SysFont(None, 22)
@@ -683,9 +740,9 @@ class MultiBoxTestEnv(BaseEnv):
 
 
 
-def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
+def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_on,
              goal_tolerance=None, trained_DDP=True, seed=42,
-             assignment_strategy="greedy"):
+             assignment_strategy="greedy", debug_plot_no_guidance=False):
     """
     Run multi-box push evaluation with the given env class.
 
@@ -694,6 +751,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
         - model_type: 'interleave' or 'sequential'
         - ckpt_path: path to diffusion model checkpoint
         - n_episodes: number of test episodes
+        - apply_guidance: do guidance based sampling
         - goal_tolerance: override goal tolerance (meters). None = use config default
         - trained_DDP: whether checkpoint was trained with DDP
         - seed: random seed
@@ -739,6 +797,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
         goal_tolerance=goal_tolerance,
         render_on=render_on,
         assignment_strategy=assignment_strategy,
+        debug_plot_no_guidance=debug_plot_no_guidance,
     )
 
     occ_cfg = cfg["occ"]
@@ -765,7 +824,8 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
     frames_per_segment = int(round(obs_dt / render_dt))
     Tp = policy.n_future_steps
     k_nearest = policy.k_nearest
-    max_plan_steps = 600  # ! may need to tune this
+    # per-env, comes from the test yaml (fallback 600). See <env>_config.yaml.
+    max_plan_steps = env.max_plan_steps
 
     clock = pygame.time.Clock() if render_on else None  # need this to cap frame rate
 
@@ -785,6 +845,9 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
         plan_step = 0
 
         while plan_step < max_plan_steps and not done:
+            # cleared each iteration so the flag only persists within one plan execution
+            env.replan_now = False
+
             # pick next box/goal
             if current_box_idx is None or current_box_idx in env.placed_boxes:
                 current_box_idx, current_goal_idx = env.compute_next_assignment()
@@ -856,7 +919,16 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
                 'movable_positions': obs['movable_positions'],
             })
 
-            # object future only used in guidance 
+            # When debug_plot_no_guidance is on with apply_guidance, seed both
+            # the guided and no-guidance samples from the same per-plan RNG so
+            # the only difference between the two paths is guidance itself.
+            # Pattern mirrors single_box_test.py.
+            do_compare_sample = bool(debug_plot_no_guidance and apply_guidance)
+            cmp_seed = ep * 100000 + plan_step
+            gen_main = (torch.Generator(device=device).manual_seed(cmp_seed)
+                        if do_compare_sample else None)
+
+            # object future only used in guidance
             robot_future, _ = policy.sample_future_poses(
                 robot_history_norm=norm['robot_traj'],
                 target_history_norm=norm['target_traj'],
@@ -868,7 +940,9 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
                 movable_map=obs['movable_map'],
                 box_mask=obs['box_mask'],
                 skill_token=obs['skill_token'],
-                apply_guidance=(skill_token == 1),
+                # apply_guidance=(skill_token == 1),
+                apply_guidance=apply_guidance,
+                generator=gen_main,
             )
 
             # unnorm traj -> still in obs-step robot frame so rotate xy back to world
@@ -886,11 +960,45 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
             path, move_signs = controller.convert_waypoints(robot_current, future_np)
             env.planned_path = path
 
+            # Debug: also sample a no-guidance trajectory for visual reference only.
+            # Not executed; just drawn alongside the executed (guided) path.
+            # Re-seed a fresh Generator with the same cmp_seed so guided and
+            # no-guidance samples start from identical initial noise.
+            if do_compare_sample:
+                gen_ng = torch.Generator(device=device).manual_seed(cmp_seed)
+                robot_future_ng, _ = policy.sample_future_poses(
+                    robot_history_norm=norm['robot_traj'],
+                    target_history_norm=norm['target_traj'],
+                    target_pose=obs['target_pose'],
+                    goal_pose=obs['goal_pose'],
+                    robot_pose=obs['robot_pose'],
+                    movable_positions=norm['movable_positions'],
+                    static_map=obs['static_map'],
+                    movable_map=obs['movable_map'],
+                    box_mask=obs['box_mask'],
+                    skill_token=obs['skill_token'],
+                    apply_guidance=False,
+                    generator=gen_ng,
+                )
+                robot_future_ng_unnorm = policy.normalizer.unnormalize(
+                    {'robot_traj': robot_future_ng}
+                )['robot_traj']
+                robot_future_ng_world = CausalTrajDecoder.from_robot_frame_4d(
+                    robot_future_ng_unnorm, anchor_xy, anchor_theta)
+                future_ng_np = robot_future_ng_world[0].detach().cpu().numpy()
+                ref_path, _ = controller.convert_waypoints(robot_current, future_ng_np)
+                env.debug_no_guidance_path = ref_path
+            else:
+                env.debug_no_guidance_path = None
+
             # execute full predicted traj
             # controller indexes the planned reference by elapsed plan time so advance t_elapsed once per render
             # reset to 0 at each replan
             t_elapsed = 0.0
             ctrl_dt = 1.0 / env.render_fps
+            # ! IMP: zero the slew-rate state at each replan so _prev_v / _prev_w
+            # don't carry over from the last plan's tail and yank the controller
+            controller.reset()
 
             for wp_idx in range(Tp):
                 # ! may need to tune this, only giving frames_per_segment to reach waypoint
@@ -898,7 +1006,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
                 for _ in range(frames_per_segment):
                     robot_pose_4d = env.get_robot_pose_4d()
                     fwd, ang, dist = controller.compute_control(
-                        robot_pose_4d, env.planned_path, t_elapsed, move_signs)
+                        robot_pose_4d, env.planned_path, t_elapsed, move_signs, dt=ctrl_dt)
 
                     env.step((fwd, ang))
                     t_elapsed += ctrl_dt
@@ -907,8 +1015,21 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
                         env.render()
                         clock.tick(env.render_fps)
 
-                    if dist < controller.arrival_thresh:
-                        break
+                    # if dist < controller.arrival_thresh:
+                    #     break
+
+                    # if env.replan_now:
+                    #     break
+
+                # # placement happened mid-segment -> bail out of wp loop -> replan
+                # # avoids robot following the now-stale plan and disturbing the placed box
+                # if env.replan_now:
+                #     print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
+                #           f"  ({len(env.placed_boxes)}/{env.n_goals})")
+                #     if len(env.placed_boxes) == env.n_goals:
+                #         success = True
+                #         done = True
+                #     break
 
                 # push obs after each segment
                 robot_pose = env.get_robot_pose_4d()
@@ -924,7 +1045,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, render_on,
                     if len(env.placed_boxes) == env.n_goals:
                         success = True
                         done = True
-                    break  # replan with new assignment
+                        break
 
                 if env.episode_discard:
                     print(f"  !!! Placed box disturbed, episode discarded")
@@ -954,13 +1075,17 @@ def make_eval_parser(description="Multi-box push test"):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--model_type", type=str, choices=["interleave", "sequential"], required=True)
     parser.add_argument("--ckpt_path", type=str, required=True)
-    parser.add_argument("--n_episodes", type=int, default=100)
+    parser.add_argument("--n_episodes", type=int, default=10)
     parser.add_argument("--render", action="store_true", help="Show pygame rendering")
+    parser.add_argument("--apply_guidance", action="store_true", default=False, help="applies guidance based sampling")
     parser.add_argument("--goal_tolerance", type=float, default=None,
                         help="Override goal tolerance in meters (default: use config)")
     parser.add_argument("--trained_ddp", action="store_true", default=True)
     parser.add_argument("--assignment", type=str, choices=["greedy", "gtsp"], default="greedy",
                         help="Box-to-goal assignment strategy (default: greedy)")
+    parser.add_argument("--debug_plot_no_guidance", action="store_true", default=False,
+                        help="When --apply_guidance is on, also sample (but don't execute) "
+                             "a no-guidance trajectory and render it for reference")
     parser.add_argument("--seed", type=int, default=42)
     return parser
 
@@ -974,9 +1099,11 @@ def run_from_args(env_cls):
         model_type=args.model_type,
         ckpt_path=args.ckpt_path,
         n_episodes=args.n_episodes,
+        apply_guidance=args.apply_guidance,
         render_on=args.render,
         goal_tolerance=args.goal_tolerance,
         trained_DDP=args.trained_ddp,
         seed=args.seed,
         assignment_strategy=args.assignment,
+        debug_plot_no_guidance=args.debug_plot_no_guidance,
     )

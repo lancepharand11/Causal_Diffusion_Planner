@@ -18,7 +18,8 @@ class PositionController:
 
     Output format: (N, 3) where 3 is (x, y, heading)
     """
-    def __init__(self, map_width, map_height, obs_dt=0.5, max_lin_velo=0.2, max_ang_velo=2.5,
+    def __init__(self, map_width, map_height, obs_dt=0.5, max_lin_velo=0.13, max_ang_velo=2.7,
+                 max_lin_accel=0.18, max_ang_accel=5.0,
                  Kp_pos=1.0, Kp_heading=2.0, arrival_thresh=0.01, heading_thresh=0.05):
         # self.robot_radius = robot_radius
         self.map_width = map_width
@@ -31,11 +32,24 @@ class PositionController:
         self.heading_thresh = heading_thresh
         self.max_lin_velo = max_lin_velo
         self.max_ang_velo = max_ang_velo
+        # ! IMP: slew rate caps. bound |dv|, |dw| per control tick to prevent the
+        # sudden speed-up at segment / replan boundaries that pushes the box into
+        # overshoot via momentum. caller passes dt to compute_control.
+        self.max_lin_accel = float(max_lin_accel)
+        self.max_ang_accel = float(max_ang_accel)
+        # slew state, see reset()
+        self._prev_v = 0.0
+        self._prev_w = 0.0
 
-        # ! tuned, don't touch 
+        # ! tuned, don't touch
         self.Ky = 8
         self.Kx = 1.5
         self.Ktheta = 3
+
+    def reset(self):
+        """Zero slew state. Call when starting a new plan / re-planning."""
+        self._prev_v = 0.0
+        self._prev_w = 0.0
 
     def convert_waypoints(self, robot_current_pose, robot_future_traj):
         """
@@ -78,7 +92,7 @@ class PositionController:
         
         return path, move_signs
 
-    def compute_control(self, robot_pose, path, t_elapsed, move_signs):
+    def compute_control(self, robot_pose, path, t_elapsed, move_signs, dt=1.0/30.0):
         """
         Kanayama control law for a differential-drive robot
 
@@ -87,23 +101,33 @@ class PositionController:
             - path: (N, 3) [x, y, heading]
             - t_elapsed: seconds since path started
             - move_signs: (N-1,) +1 forward, -1 reverse
+            - dt: control tick duration in seconds. used for slew-rate limiting.
+                  default = 1/30 to match render_fps=30 in single_box_test.py
 
         returns: (v, w, dist_to_end)
         """
         assert len(move_signs) > 0, "Need to provide move signs"
 
-        seg_dur = self.obs_dt
         N = int(path.shape[0])
-        total_dur = max((N - 1) * seg_dur, 1e-6)
+
+        # per-segment duration stretched so v_ref <= max_lin_velo
+        seg_lens = np.linalg.norm(path[1:, :2] - path[:-1, :2], axis=1)  # (N-1,)
+        v_ref_raw = seg_lens / self.obs_dt  # (N-1,) speed required at original rate
+        scale = np.maximum(1.0, v_ref_raw / self.max_lin_velo)  # (N-1,) >= 1
+        seg_durs = self.obs_dt * scale  # (N-1,) stretched per-segment duration
+        seg_starts = np.concatenate([[0.0], np.cumsum(seg_durs)])  # (N,)
+        total_dur = max(float(seg_starts[-1]), 1e-6)
 
         x, y = float(robot_pose[0]), float(robot_pose[1])
         theta = float(np.arctan2(robot_pose[2], robot_pose[3]))
         dist_to_end = float(np.linalg.norm(path[-1, :2] - np.array([x, y])))
 
-        # locate segment k
+        # locate segment k by cumulative seg_starts
         t = float(np.clip(t_elapsed, 0.0, total_dur - 1e-9))
-        k = min(int(t // seg_dur), N - 2)  # N - 2 total segs since N - 1 waypoints 
-        alpha = (t - k * seg_dur) / seg_dur  # frac through current seg 
+        k = int(np.searchsorted(seg_starts, t, side='right') - 1)
+        k = min(max(k, 0), N - 2)
+        seg_dur = float(seg_durs[k])
+        alpha = (t - float(seg_starts[k])) / seg_dur  # frac through current seg
 
         p0 = path[k]
         p1 = path[k + 1]
@@ -114,9 +138,11 @@ class PositionController:
         dtheta = restrict_heading_range(p1[2] - p0[2])
         theta_ref = restrict_heading_range(p0[2] + alpha * dtheta)
 
-        # ref velos (which are constant within segment k)
+        # ref velos (which are constant within segment k). seg_dur is the
+        # per-segment stretched duration -> |v_ref| <= max_lin_velo by construction
         sign = float(move_signs[k])
-        seg_len = float(np.linalg.norm(p1[:2] - p0[:2]))
+        seg_len = float(seg_lens[k])
+        # OLD: seg_len = float(np.linalg.norm(p1[:2] - p0[:2]))
         v_ref = sign * seg_len / seg_dur
         w_ref = dtheta / seg_dur
 
@@ -134,10 +160,25 @@ class PositionController:
         # control law
         v = v_ref * np.cos(e_theta) + self.Kx * e_x
         w = w_ref + v_gain * (self.Ky * e_y + self.Ktheta * np.sin(e_theta))
+        
+        # magnitude clip with kinematic brake so v can decelerate to 0 by path end under the accel limit
+        v_brake = float(np.sqrt(2.0 * self.max_lin_accel * max(dist_to_end, 0.0)))
+        v_cap = min(self.max_lin_velo, v_brake)
+        # OLD: v = float(np.clip(v, -self.max_lin_velo, self.max_lin_velo))
+        v = float(np.clip(v, -v_cap, v_cap))
 
-        return (float(np.clip(v, -self.max_lin_velo, self.max_lin_velo)),
-                float(np.clip(w, -self.max_ang_velo, self.max_ang_velo)),
-                dist_to_end)
+        # magnitude clip
+        w = float(np.clip(w, -self.max_ang_velo, self.max_ang_velo))
+
+        # ! IMP: slew-rate clip. bounds |dv|, |dw| per tick so segment-to-segment
+        dv_max = self.max_lin_accel * dt
+        dw_max = self.max_ang_accel * dt
+        v = float(np.clip(v, self._prev_v - dv_max, self._prev_v + dv_max))
+        w = float(np.clip(w, self._prev_w - dw_max, self._prev_w + dw_max))
+        self._prev_v = v
+        self._prev_w = w
+
+        return (v, w, dist_to_end)
 
     def compute_control_p_simple(self, robot_pose, target_waypoint, move_sign=1):
         """
