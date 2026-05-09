@@ -26,4 +26,4 @@ static_obstacles:
 
 # upper bound on outer plan-step iterations in evaluate() before forcing a timeout.
 # each plan step = one diffusion replan + executing all Tp waypoints.
-max_plan_steps: 150
+max_plan_steps: 200

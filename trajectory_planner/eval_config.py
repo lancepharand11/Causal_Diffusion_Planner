@@ -64,12 +64,12 @@ class InterleaveEvalConfig(EvalConfig):
     # 'dps': grad wrt x_t (the noisy sample, Phase A WITH grad), then standard
     #         scheduler.step followed by subtracting the gradient. eps_theta
     #         re-smooths every step naturally, so guidance_end_frac is not used
-    guidance_method: str = 'dps'
+    guidance_method: str = 'mpgd'
 
     # guidance window. Active for t in [end_t, start_t) under MPGD
     #   -> for DPS only the start gate is used (end_frac is ignored)
     guidance_start_frac: float = 0.14
-    guidance_end_frac: float = 0.02
+    guidance_end_frac: float = 0.04
 
     # user set tuning weights
     c_place: Optional[float] = 0.1  # assym overshoot cost on last box position 

@@ -35,6 +35,6 @@ if __name__ == "__main__":
                         --goal_tolerance 0.02 \
                         --trained_ddp \
                         --render \
-                        --seed 0
+                        --seed 8
     """
     
