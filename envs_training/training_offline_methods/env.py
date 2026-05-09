@@ -19,7 +19,6 @@ Episode logic:
     - auto skill label (NavigateTo / PushBoxToGoal) printed to terminal for the teleop user
     - episode is flagged for discard if robot or current box contacts a placed box
     - after all boxes placed, buffer frames continue recording so the user can reverse away
-    - 25% of episodes have a central static obstacle
 
 Based on area_clearing.py (BenchNPIN) but adapted for multi-goal placement w/ teleop data collection.
 """
@@ -68,13 +67,20 @@ class BoxPushTrainingEnv(BaseEnv):
     Observation recording at obs_dt is handled by the collector.
     """
 
-    def __init__(self, cfg_path=None):
+    VALID_STRATEGIES = {"greedy", "tsp"}
+
+    def __init__(self, cfg_path=None, assignment_strategy="greedy"):
         super().__init__()
 
         if cfg_path is None:
             cfg_path = os.path.join(os.path.dirname(__file__), "config.yaml")
         with open(cfg_path, "r") as f:
             self.cfg = yaml.safe_load(f)
+
+        if assignment_strategy not in self.VALID_STRATEGIES:
+            raise ValueError(f"Unknown assignment_strategy: {assignment_strategy}. "
+                             f"Must be one of {self.VALID_STRATEGIES}")
+        self.assignment_strategy = assignment_strategy
 
         self.env_width = self.cfg["arena"]["width"]
         self.env_height = self.cfg["arena"]["height"]
@@ -145,9 +151,13 @@ class BoxPushTrainingEnv(BaseEnv):
 
         self._linear_cmd = 0.0
         self._angular_cmd = 0.0
-        self.has_static_obstacle = False
+        self.has_static_obstacle = False  # ! just as an init, this gets overrided 
         self._static_obs_bounds = None
         self._robot_hit_wall = False
+
+        # cached ordered (box_idx, goal_idx) pairs from the TSP tour. Computed
+        # once per episode on first call to _tsp_next_assignment.
+        self._tsp_tour_pairs = None
 
     # ── space & arena ────────────────────────────────────────────────
 
@@ -210,15 +220,33 @@ class BoxPushTrainingEnv(BaseEnv):
             )
 
     def _create_static_obstacle(self):
-        """25% chance of a large obstacle near the center of the arena."""
+        """spawns a large obstacle near the center of the arena w/ some prob"""
         if random.random() > self.static_obs_prob:
             self.has_static_obstacle = False
             return
 
-        self.has_static_obstacle = True
         sw, sh = self.static_obs_dims
-        cx = random.uniform(-1.0, 1.0)
-        cy = random.uniform(-1.0, 1.0)
+
+        # constrain obstacle bbox to the workspace, leaving robot_width clearance
+        # from each wall so the robot can navigate past it
+        wall_margin = self.robot_width
+        cx_lim = self.env_width / 2 - sw / 2 - wall_margin
+        cy_lim = self.env_height / 2 - sh / 2 - wall_margin
+        if cx_lim <= 0 or cy_lim <= 0:
+            # obstacle too large to fit in workspace with margin -> skip
+            self.has_static_obstacle = False
+            return
+
+        self.has_static_obstacle = True
+        # OLD: unconstrained cx, cy in [-1, 1] could put obstacle outside arena (e.g. cy=1.0 + sh/2=0.2 = 1.2 > env_height/2=0.775)
+        # cx = random.uniform(-1.0, 1.0)
+        # cy = random.uniform(-1.0, 1.0)
+        # OLD: uniform across the full valid range -> spread obstacles too uniformly across arena
+        # cx = random.uniform(-cx_lim, cx_lim)
+        # cy = random.uniform(-cy_lim, cy_lim)
+        # triangular(-lim, lim, mode=0) -> peaks at the arena center, falls to 0 at lim
+        cx = random.triangular(-cx_lim, cx_lim, 0.0)
+        cy = random.triangular(-cy_lim, cy_lim, 0.0)
         verts = [
             (cx - sw / 2, cy - sh / 2), (cx + sw / 2, cy - sh / 2),
             (cx + sw / 2, cy + sh / 2), (cx - sw / 2, cy + sh / 2),
@@ -432,8 +460,16 @@ class BoxPushTrainingEnv(BaseEnv):
     #
     def _compute_next_assignment(self):
         """
-        Greedy: nearest unplaced box to robot -> nearest unassigned goal for that box.
+        Dispatch to the configured assignment strategy.
         returns: (box_idx, goal_idx) or (None, None) if all placed
+        """
+        if self.assignment_strategy == "tsp":
+            return self._tsp_next_assignment()
+        return self._greedy_next_assignment()
+
+    def _greedy_next_assignment(self):
+        """
+        Greedy: nearest unplaced box to robot -> nearest unassigned goal for that box.
         """
         robot_pos = np.array(self._robot.position)
 
@@ -464,6 +500,41 @@ class BoxPushTrainingEnv(BaseEnv):
             self.assignments[best_box] = best_goal
             self.goal_slots[best_goal]["assigned_box"] = best_box
         return best_box, best_goal
+
+    def _tsp_next_assignment(self):
+        """
+        Solve the TSP once at the start of the episode and cache the ordered
+        (box_idx, goal_idx) pairs. Subsequent calls just pop the next pair whose
+        box hasn't been placed yet.
+        """
+        if self._tsp_tour_pairs is None:
+            from tsp_planner.planner import GTSPPlanner
+
+            planner = GTSPPlanner()
+            planner.snapshot(self.get_world_state(), self.attribute_dict)
+            tour = planner.solve()  # ["start", "box_a", "goal_x", ..., "end"]
+
+            body = tour[1:-1]  # strip start/end
+            pairs = []
+            for i in range(0, len(body), 2):
+                box_idx = int(body[i].split("_")[1])
+                goal_idx = int(body[i + 1].split("_")[1])
+                pairs.append((box_idx, goal_idx))
+            self._tsp_tour_pairs = pairs
+
+            print(f"  TSP tour: " + " -> ".join(
+                [f"box_{b}@goal_{g}" for b, g in pairs]
+            ))
+
+        for box_idx, goal_idx in self._tsp_tour_pairs:
+            if box_idx in self.placed_boxes:
+                continue
+            if box_idx not in self.assignments:
+                self.assignments[box_idx] = goal_idx
+                self.goal_slots[goal_idx]["assigned_box"] = box_idx
+            return box_idx, goal_idx
+
+        return None, None
     
     def _update_task(self):
         """
@@ -591,6 +662,7 @@ class BoxPushTrainingEnv(BaseEnv):
         self.goal_slots = []
         self._static_obs_bounds = None
         self._robot_hit_wall = False
+        self._tsp_tour_pairs = None
 
         if seed is not None:
             random.seed(seed)
@@ -598,7 +670,7 @@ class BoxPushTrainingEnv(BaseEnv):
 
         self._create_space()
         self._create_walls()
-        # self._create_static_obstacle()  # TODO: re-enable for 25% of episodes
+        self._create_static_obstacle()
         self._generate_goal_slots()
         self._create_robot()
         self._spawn_boxes()
