@@ -174,9 +174,9 @@ class Dataset(torch.utils.data.Dataset):
         normalizer = LinearNormalizer()
         normalizer.fit(data={
             'action': robot_4d,
-            'robot_pose': robot_4d,
+            'robot_traj': robot_4d,
             'goal_pose': goal_pos_valid,
-            'target_history': goal_pos_valid,   # same coordinate space as goal
+            'target_traj': goal_pos_valid,
             'movable_positions': movable_pos_arr,
         }, last_n_dims=1, mode=mode, **kwargs)
         normalizer['image'] = get_image_range_normalizer()
@@ -243,8 +243,8 @@ class Dataset(torch.utils.data.Dataset):
         return {
             'obs': {
                 'image': image,                 # (T, C, H, W)
-                'robot_pose': robot_4d,         # (T, 4)
-                'target_history': target_hist,  # (n_obs, 2)
+                'robot_traj': robot_4d,         # (T, 4)
+                'target_traj': target_hist,     # (n_obs, 2)
                 'goal_pose': goal_xy,           # (2,)
                 'static_map': static_map,       # (1, H, W)
                 'movable_map': movable_map,     # (1, H, W)
@@ -268,8 +268,8 @@ def test():
     dataset = Dataset(zarr_path, horizon=16, n_obs=4, k_nearest=3, val_ratio=0.1)
     first = dataset[0]
     print("image:             ", first['obs']['image'].shape)
-    print("robot_pose:        ", first['obs']['robot_pose'].shape)
-    print("target_history:    ", first['obs']['target_history'].shape)
+    print("robot_traj:        ", first['obs']['robot_traj'].shape)
+    print("target_traj:       ", first['obs']['target_traj'].shape)
     print("goal_pose:         ", first['obs']['goal_pose'].shape)
     print("static_map:        ", first['obs']['static_map'].shape)
     print("movable_map:       ", first['obs']['movable_map'].shape)

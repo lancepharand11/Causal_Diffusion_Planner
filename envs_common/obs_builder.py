@@ -33,7 +33,8 @@ class ObsBuilder:
         robot_pose: (1, 3) WORLD-frame robot pose [x, y, theta] at obs_step
     """
     def __init__(self, occ_size, local_map_width, k_nearest, n_obs_steps,
-                 dilate_static=False, robot_radius=None, goal_half_extent=None):
+                 dilate_static=False, robot_radius=None, goal_half_extent=None,
+                 to_robot_frame=True):
         """
         args:
             - local_map_width: meters covered by the occ map
@@ -52,6 +53,7 @@ class ObsBuilder:
         self.n_obs_steps = n_obs_steps
         self.dilate_static = dilate_static
         self.goal_half_extent = float(goal_half_extent) if goal_half_extent is not None else None
+        self.to_robot_frame = to_robot_frame
 
         # robot radius in pixels — needed for EDT normalization on the static map
         # (must match the dataset's clip_dist so train/test stats are aligned).
@@ -353,13 +355,17 @@ class ObsBuilder:
         obs_robot_theta = float(math.atan2(obs_robot_4d[2], obs_robot_4d[3]))
         robot_pose_world = np.array([obs_robot_xy[0], obs_robot_xy[1], obs_robot_theta], dtype=np.float32)
 
-        # rotate histories into the obs-step robot frame
-        robot_hist = self._rotate_robot_4d_to_robot_frame(
-            robot_hist_world, obs_robot_xy, obs_robot_theta)  # (To, 4)
-        target_hist = self._rotate_xy_to_robot_frame(
-            target_hist_world, obs_robot_xy, obs_robot_theta)  # (To, 2)
-        movable_pos = self._rotate_xy_to_robot_frame(
-            movable_pos_world, obs_robot_xy, obs_robot_theta)  # (K, To, 2)
+        if self.to_robot_frame:
+            robot_hist = self._rotate_robot_4d_to_robot_frame(
+                robot_hist_world, obs_robot_xy, obs_robot_theta)  # (To, 4)
+            target_hist = self._rotate_xy_to_robot_frame(
+                target_hist_world, obs_robot_xy, obs_robot_theta)  # (To, 2)
+            movable_pos = self._rotate_xy_to_robot_frame(
+                movable_pos_world, obs_robot_xy, obs_robot_theta)  # (K, To, 2)
+        else:
+            robot_hist = robot_hist_world                          # (To, 4) world frame
+            target_hist = target_hist_world                        # (To, 2) world frame
+            movable_pos = movable_pos_world                        # (K, To, 2) world frame
 
         target_current_world = target_hist_world[-1].astype(np.float32)
 

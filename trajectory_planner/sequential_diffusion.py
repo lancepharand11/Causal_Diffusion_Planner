@@ -83,6 +83,7 @@ class SequentialDiffusionPlanner(DiffusionPlannerBase):
                             use_ema: bool = True,
                             generator=None,
                             apply_guidance: bool = False,
+                            image = None
                             ):
         """
         args:

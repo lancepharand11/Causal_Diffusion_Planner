@@ -106,6 +106,7 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
                             generator=None,
                             apply_guidance: bool = True,
                             guidance_method: str = None,
+                            image = None
                             ):
         """
         args:
