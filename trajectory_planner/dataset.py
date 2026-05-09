@@ -4,6 +4,7 @@ import copy
 import numpy as np
 import pygame
 from typing import Dict
+from scipy.ndimage import distance_transform_edt
 from envs_training.training_offline_methods.utils.pytorch_util import dict_apply
 from envs_training.training_offline_methods.utils.replay_buffer import ReplayBuffer
 from envs_training.training_offline_methods.utils.sampler import (
@@ -115,6 +116,7 @@ class Dataset(torch.utils.data.Dataset):
     """
     def __init__(self,
                  zarr_path,
+                 robot_radius_px,
                  horizon=1,
                  n_obs=1,
                  k_nearest=3,
@@ -179,6 +181,7 @@ class Dataset(torch.utils.data.Dataset):
             float(occ_size) / float(local_map_width)
             if occ_size is not None and local_map_width is not None else None
         )
+        self.robot_radius_px = robot_radius_px
         self._occ_surf = None  # pygame surface
         self.morph_aug_prob = float(morph_aug_prob)
         self.morph_aug_kernel = int(morph_aug_kernel)
@@ -565,7 +568,12 @@ class Dataset(torch.utils.data.Dataset):
                 mov_xy[ki] = self._to_robot_frame_xy(all_poses[:obs_step + 1, col, :2], obs_robot_xy, obs_robot_theta)
 
         # Occupancy maps at obs_step
-        static_map = static_map_raw[obs_step][np.newaxis]
+        occp_stat_map = static_map_raw[obs_step][np.newaxis]
+        free = (occp_stat_map[0] == 0)
+        edt = distance_transform_edt(free).astype(np.float32)  # (H, W) in pixel units
+        clip_dist = 3.0 * self.robot_radius_px  # this is for saturation -> any opening greater than this doesn't affect planning 
+        edt = np.clip(edt / clip_dist, 0.0, 1.0)
+        static_map = np.concatenate([occp_stat_map.astype(np.float32), edt[np.newaxis]], axis=0)  # (2, H, W)
 
         if self._has_segmented_map_geom():
             # 3-channel robot centric segmented map rebuilt from raw poses.
@@ -803,13 +811,17 @@ if __name__ == "__main__":
     box_half_extent = float(cfg["box"]["length"]) / 2.0
     occ_size = int(cfg["occ"]["local_map_pixel_width"])
     local_map_width = float(cfg["occ"]["local_map_width"])
+    occ_ppm = occ_size / local_map_width
+    robot_radius_px = max(1, int(round(float(cfg["robot"]["bumper_width"]) / 2.0 * occ_ppm)))
 
     print(f"[loaded config] box_half_extent={box_half_extent}, "
           f"occ_size={occ_size}, local_map_width={local_map_width}, "
+          f"robot_radius_px={robot_radius_px}, "
           f"n_robot_polys={len(robot_body_polys)}")
 
     ds = Dataset(
         zarr_path=args.zarr,
+        robot_radius_px=robot_radius_px,
         horizon=args.horizon,
         n_obs=args.n_obs,
         k_nearest=args.k_nearest,

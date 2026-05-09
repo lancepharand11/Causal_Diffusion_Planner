@@ -24,7 +24,7 @@ torch.backends.cudnn.benchmark = True
 Transition = namedtuple("Transition", ("state", "action", "reward", "ministeps", "next_state"))
 
 """
-! IMP: train.gamma in the SAM training cfg MUST equal sam.pbrs_gamma in the env cfg
+! IMP: train.gamma in the SAM training cfg should equal sam.pbrs_gamma in the env cfg (doesn't have, but it would be biased)
 (both default to 0.99). PBRS is policy-invariant only when these match.
 
 Modified from: https://github.com/IvanIZ/BenchPush/blob/main/benchpush/baselines/area_clearing/sam/policy.py
@@ -339,8 +339,13 @@ class BoxPushSAM:
         state, _ = env.reset()
         total_timesteps_with_warmup = total_timesteps + learning_starts
 
-        # per episode total reward -> printed at episode end
+        # per episode totals -> printed at episode end
         ep_reward = 0.0
+        ep_r_task = 0.0
+        ep_r_pbrs = 0.0
+        ep_r_wall = 0.0
+        ep_hit_placed_count = 0
+        ep_wall_hit_count = 0
 
         for timestep in tqdm(
             range(start_timestep, total_timesteps_with_warmup),
@@ -364,6 +369,11 @@ class BoxPushSAM:
             ministeps = info["ministeps"]
             done = terminated or truncated
             ep_reward += reward
+            ep_r_task += info["reward_task"]
+            ep_r_pbrs += info["reward_pbrs"]
+            ep_r_wall += info["reward_wall_penalty"]
+            ep_hit_placed_count += int(info["hit_placed_box"])
+            ep_wall_hit_count += int(info["reward_wall_penalty"] < 0)
 
             # store transition -> next_state is None if episode ended, so DQN bootstrap doesn't carry across episodes
             replay_buffer.push(state, action, reward, ministeps, next_state if not done else None)
@@ -371,25 +381,34 @@ class BoxPushSAM:
 
             # reset on episode end
             if done:
-                state, _ = env.reset()
-                episode += 1
+                tag = "TRUNC" if truncated else ("DONE" if terminated else "?")
+                print(
+                    f"\n[ep {episode + 1}] {tag}; reward={ep_reward:+.2f} "
+                    f"(task={ep_r_task:+.2f} pbrs={ep_r_pbrs:+.2f} wall={ep_r_wall:+.2f})  "
+                    f"placed={info['cumulative_boxes_placed']}/{len(env.goal_slots)}  "
+                    f"hit_placed={ep_hit_placed_count} wall_hits={ep_wall_hit_count}; "
+                    f"steps={info['step']}; tol={env.goal_tolerance:.4f}",
+                    flush=True,
+                )
+                logging.info(
+                    f"Episode {episode + 1} {tag}. reward={ep_reward:+.2f} "
+                    f"task={ep_r_task:+.2f} pbrs={ep_r_pbrs:+.2f} wall={ep_r_wall:+.2f} "
+                    f"placed={info['cumulative_boxes_placed']} "
+                    f"hit_placed={ep_hit_placed_count} wall_hits={ep_wall_hit_count}"
+                )
+                ep_reward = 0.0
+                ep_r_task = 0.0
+                ep_r_pbrs = 0.0
+                ep_r_wall = 0.0
+                ep_hit_placed_count = 0
+                ep_wall_hit_count = 0
 
+                episode += 1
                 frac = min(episode / DECAY_EPS, 1.0)
                 new_tol = TOL_START - frac * (TOL_START - TOL_FINAL)
                 env._set_goal_tol(new_tol)
 
-                tag = "TRUNC" if truncated else ("DONE" if terminated else "?")
-                print(
-                    f"\n[ep {episode}] {tag}; reward={ep_reward:+.2f}  "
-                    f"placed={info['cumulative_boxes_placed']}/{len(env.goal_slots)}  "
-                    f"hit_placed={info['hit_placed_box']}; steps={info['step']}; new_tol={new_tol}",
-                    flush=True,
-                )
-                logging.info(
-                    f"Episode {episode} {tag}. reward={ep_reward:+.2f} "
-                    f"placed={info['cumulative_boxes_placed']} hit_placed={info['hit_placed_box']}"
-                )
-                ep_reward = 0.0
+                state, _ = env.reset()
 
             # train DQN once warmup is over and buffer has enough samples
             if timestep >= learning_starts and len(replay_buffer) >= self.batch_size:

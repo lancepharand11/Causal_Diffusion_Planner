@@ -16,3 +16,25 @@ class ClusterDeliveryTestEnv(MultiBoxTestEnv):
 
 if __name__ == "__main__":
     run_from_args(ClusterDeliveryTestEnv)
+
+
+    """
+     python envs_test/cluster_delivery_env.py --model_type  interleave \
+                        --ckpt_path multi_box_planner_ckpts/20260505-2327_4_ddim/epoch_0100.pt \
+                        --apply_guidance \
+                        --debug_plot_no_guidance \
+                        --goal_tolerance 0.02 \
+                        --trained_ddp \
+                        --render \
+                        --seed 8
+    """
+    
+    """
+    python envs_test/cluster_delivery_env.py --model_type  interleave \
+                        --ckpt_path multi_box_planner_ckpts/20260505-2327_4_ddim/epoch_0100.pt \
+                        --goal_tolerance 0.02 \
+                        --trained_ddp \
+                        --render \
+                        --seed 0
+    """
+    

@@ -83,7 +83,7 @@ buffer_frames_after_done: 0
 # SAM reuses these as max linear/angular speed in its P-controller
 teleop:
   linear_speed: 0.2  # m/s
-  angular_speed: 1.0  # rad/s
+  angular_speed: 2.5  # rad/s
 
 sam:
   # action execution (P-controller toward decoded waypoint)
@@ -105,7 +105,7 @@ sam:
 
   # PBRS shaping params
   pushing_reward_multiplier: 5.0
-  pbrs_gamma: 0.99  # ! if it doesn't equal train.gamma below then PBRS is biased
+  pbrs_gamma: 1.0  # ! if it doesn't equal train.gamma below then PBRS is biased
 
   # penalty for hitting wall 
   boundary_penalty: 0.25

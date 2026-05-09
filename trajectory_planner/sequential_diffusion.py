@@ -6,7 +6,11 @@ from trajectory_planner.diffusion_core import (
     TrainConfig,
     DiffusionTrainConfig,  # back-compat alias
 )
-from trajectory_planner.energy_functions import tweedie_x0, guidance_cost, push_direction
+from trajectory_planner.energy_functions import (
+    tweedie_x0, guidance_cost, push_direction,
+    bad_approach_indicator, already_placed_indicator, retreat_gate,
+    build_sdf_robot_frame,
+)
 from trajectory_planner.eval_config import SequentialEvalConfig
 from trajectory_planner.planner_components.trajectory_decoder import CausalTrajDecoder
 
@@ -107,7 +111,7 @@ class SequentialDiffusionPlanner(DiffusionPlannerBase):
         scheduler = self.noise_scheduler
         scheduler.set_timesteps(self.num_inference_steps, device=device)
 
-        scene_tokens, scene_kpm = model.encoder_scene(movable_positions, static_map, movable_map, box_mask)
+        scene_dict = model.encoder_scene(movable_positions, static_map, movable_map, box_mask)
 
         # Phase A: fully denoise robot trajectory
         robot_future = torch.randn((B, Tp, self.robot_pose_dim), device=device, generator=generator)
@@ -127,7 +131,7 @@ class SequentialDiffusionPlanner(DiffusionPlannerBase):
             with torch.no_grad():
                 robot_eps_full = self._phase_forward(
                     model, "A", robot_window, t_batch, skill_token, goal_pose,
-                    target_pose, robot_pose, scene_tokens, scene_kpm,
+                    target_pose, robot_pose, scene_dict,
                 )
 
             robot_eps = robot_eps_full[:, To:]  # (B, Tp, robot_pose_dim)
@@ -137,36 +141,65 @@ class SequentialDiffusionPlanner(DiffusionPlannerBase):
         # robot_future = robot_future.clone()
         # robot_future[:, :1] = a_prev
 
-        # Phase B: fully denoise object trajectory conditioned on the clean robot
-        robot_clean_window = torch.cat([robot_history_norm, robot_future], dim=1)
-        object_future = self._denoise_object_full(
-            model, target_history_norm, robot_clean_window, skill_token,
-            goal_pose, target_pose, robot_pose, scene_tokens, scene_kpm, generator=generator,
-        )
-
         # update robot traj by guidance cost through Phase B -> post refinement
         if apply_guidance:
-            T_train = scheduler.config.num_train_timesteps
-            refine_t = max(1, int(T_train * self.refine_t_frac))
-
             is_push = (skill_token != 0)
 
             if is_push.any():
-                # compute d_hat once from the fully denoised object_future before the refinement loop
-                obj_init_unnorm = self.normalizer.unnormalize(
-                    {'target_traj': object_future})['target_traj']
-                obj_init_world = CausalTrajDecoder.from_robot_frame(
-                    obj_init_unnorm,
-                    robot_pose[:, None, :2],
-                    robot_pose[:, None, 2],
+                robot_clean_window = torch.cat([robot_history_norm, robot_future], dim=1)
+                object_future = self._denoise_object_full(
+                    model, target_history_norm, robot_clean_window, skill_token,
+                    goal_pose, target_pose, robot_pose, scene_dict, generator=generator,
                 )
-                fixed_d_hat = push_direction(target_pose, obj_init_world[:, 0]).detach()
+            else:
+                # navigate only so skip Phase B entirely
+                object_future = target_history_norm[:, -1:].expand(B, Tp, self.box_pose_dim).contiguous()
 
-                for _ in range(self.n_refine_steps):
+            ec = self.eval_cfg
+            T_train = scheduler.config.num_train_timesteps
+            refine_t = max(1, int(T_train * self.refine_t_frac))
+
+            if is_push.any():
+                # per-term step budgets
+                # each term gets its own unit-norm step so a satisfied term can't drown an active one
+                c_place = (ec.c_place if ec.c_place is not None else self.guidance_scale)
+                c_pred = (ec.c_pred if ec.c_pred is not None else self.guidance_scale)
+                c_coll_b = (ec.c_coll_b if ec.c_coll_b is not None else self.guidance_scale)
+                c_coll_r = (ec.c_coll_r if ec.c_coll_r is not None else self.guidance_scale)
+                c_retreat = (ec.c_retreat if ec.c_retreat is not None else self.guidance_scale)
+
+                # ! lock push axis from geometry once per plan
+                geom_delta = goal_pose[..., :2] - target_pose[..., :2]
+                fixed_d_hat = (geom_delta / geom_delta.norm(dim=-1, keepdim=True).clamp(min=1e-7)).detach()
+
+                # ! IMP: mode indicators + SDF computed ONCE per plan from observed state
+                b_bad = bad_approach_indicator(
+                    robot_pose, target_pose, goal_pose,
+                    c_align=ec.c_align, c_head=ec.c_head,
+                    r_g=ec.r_g, r_contact=ec.r_contact,
+                )
+                b_placed = already_placed_indicator(target_pose, goal_pose, r_placed=ec.r_placed)
+                m_retreat = retreat_gate(b_bad, b_placed)
+
+                sdf_field = build_sdf_robot_frame(
+                    static_occ=static_map[:, 0],
+                    goal_world=goal_pose,
+                    robot_pose=robot_pose,
+                    occ_size=self.model_cfg.map_size,
+                    local_map_width=ec.local_map_width,
+                    goal_exclusion_radius=ec.goal_exclusion_radius,
+                )
+
+                if self.debug:
+                    print(f"  [mode-diag] b_bad={b_bad[0].item():.3f} "
+                          f"b_placed={b_placed[0].item():.3f} "
+                          f"m_retreat={m_retreat[0].item():.3f}")
+
+                for k in range(self.n_refine_steps):
                     robot_future = robot_future.detach().requires_grad_(True)
                     robot_clean_window = torch.cat([robot_history_norm, robot_future], dim=1)
 
-                    # noise current obj estimate at moderate t
+                    # noise current obj estimate to moderate t
                     t_refine = torch.full((B,), refine_t, device=device, dtype=torch.long)
                     refine_noise = torch.randn_like(object_future)
                     obj_noised = scheduler.add_noise(object_future.detach(), refine_noise, t_refine)
@@ -175,7 +208,7 @@ class SequentialDiffusionPlanner(DiffusionPlannerBase):
                     # ! forward Phase B with grad -> gradient flows through robot_window conditioning
                     obj_eps_full = self._phase_forward(
                         model, "B", obj_window, t_refine, skill_token, goal_pose,
-                        target_pose, robot_pose, scene_tokens, scene_kpm,
+                        target_pose, robot_pose, scene_dict,
                         robot_window=robot_clean_window,
                     )
                     obj_eps = obj_eps_full[:, To:].float()
@@ -192,26 +225,113 @@ class SequentialDiffusionPlanner(DiffusionPlannerBase):
                         robot_pose[:, None, 2],
                     )
 
-                    # pass the fixed_d_hat 
-                    # ! all unnormed and in world frame
-                    cost = guidance_cost(
+                    # robot is fully denoised at this point -> just unnorm + to world
+                    robot_unnorm = self.normalizer.unnormalize(
+                        {'robot_traj': robot_future})['robot_traj']
+                    robot_world = CausalTrajDecoder.from_robot_frame_4d(
+                        robot_unnorm,
+                        robot_pose[:, None, :2],
+                        robot_pose[:, None, 2],
+                    )
+                    robot_world_xy = robot_world[..., :2]
+
+                    _, term_costs = guidance_cost(
                         target_traj_unnorm=obj_x0_world,
+                        robot_traj_world_xy=robot_world_xy,
                         goal_unnorm=goal_pose,
                         target_current_unnorm=target_pose,
+                        robot_pose=robot_pose,
+                        m_retreat=m_retreat,
+                        is_push=is_push,
+                        occ_size=self.model_cfg.map_size,
+                        local_map_width=ec.local_map_width,
+                        d_margin=ec.d_margin,
+                        r_g=ec.r_g,
+                        alpha=ec.alpha,
+                        w_under=ec.w_under,
+                        delta=ec.delta,
+                        omega_c=ec.omega_c,
+                        r_clear=ec.r_clear,
+                        sdf_field=sdf_field,
                         d_hat_override=fixed_d_hat,
+                        debug=self.debug,
                     )
 
-                    grad = torch.autograd.grad(cost, robot_future)[0]  # (B, Tp, robot pose dim)
-                    grad = self._clip_grad_per_sample(grad)
+                    # ! IMP: per-term active filtering
+                    # each term checked individually against cost_tol. unit-norm grads normalized
+                    # per-term would otherwise amplify a satisfied term's
+                    # small noise into a grad step
+                    active_terms = []
+                    if is_push.any():
+                        if term_costs['place'].item() >= ec.cost_tol:
+                            active_terms.append(('place', term_costs['place'], c_place))
+                        if term_costs['pred'].item() >= ec.cost_tol:
+                            active_terms.append(('pred', term_costs['pred'], c_pred))
+                        if term_costs['coll_b'].item() >= ec.cost_tol:
+                            active_terms.append(('coll_b', term_costs['coll_b'], c_coll_b))
+                    if term_costs['coll_r'].item() >= ec.cost_tol:
+                        active_terms.append(('coll_r', term_costs['coll_r'], c_coll_r))
+                    if term_costs['retreat'].item() >= ec.cost_tol:
+                        active_terms.append(('retreat', term_costs['retreat'], c_retreat))
 
-                    push_mask = is_push.float()[:, None, None]
-                    robot_future = robot_future.detach() - self.guidance_scale * grad * push_mask
+                    if not active_terms:
+                        if self.debug:
+                            print(f"  [guide-skip] iter={k} t={refine_t} "
+                                  f"no term above cost_tol={ec.cost_tol} -> skip update")
+                        robot_future = robot_future.detach()
+                        continue
+
+                    if self.debug:
+                        self._print_per_term_grads(term_costs, robot_future, tag=f" iter={k}")
+
+                        # debug stuff: where is the predicted endpoint along the push axis, and how fast is it moving?
+                        with torch.no_grad():
+                            e = obj_x0_world[:, -1] - goal_pose
+                            diag_d_hat = fixed_d_hat
+                            e_par = (e * diag_d_hat).sum(dim=-1)
+                            e_norm = e.norm(dim=-1)
+                            v_term = obj_x0_world[:, -1] - obj_x0_world[:, -2]
+                            v_par = (v_term * diag_d_hat).sum(dim=-1)
+                            print(f"  [push-diag] iter={k} t={refine_t} "
+                                f"e_par={e_par[0].item():+.4f} (>0=overshoot) "
+                                f"e_norm={e_norm[0].item():.4f} "
+                                f"v_par={v_par[0].item():+.4f} (>0=fwd vel) "
+                                f"d_hat=[{diag_d_hat[0, 0].item():+.3f}, {diag_d_hat[0, 1].item():+.3f}]")
+
+                    # per-term unit-norm grad accumulation
+                    # each term backprops separately so its contribution to the step is exactly its
+                    # own budget c
+                    step = torch.zeros_like(robot_future)
+                    gn_pre = {}
+                    for i, (name, tc, c) in enumerate(active_terms):
+                        more = (i < len(active_terms) - 1)
+                        g = torch.autograd.grad(
+                            tc, robot_future, retain_graph=(more or self.debug),
+                        )[0]
+                        gn = g.reshape(B, -1).norm(dim=-1).reshape(B, 1, 1)
+                        gn_pre[name] = gn.max().item()
+                        step = step + c * (g / (gn + 1e-8))
+
+                    if self.debug:
+                        active_names = {n for n, _, _ in active_terms}
+                        for nm, c in (('place', c_place),
+                                      ('pred', c_pred),
+                                      ('coll_b', c_coll_b),
+                                      ('coll_r', c_coll_r),
+                                      ('retreat', c_retreat)):
+                            print(f"  [guide-diag-{nm}] iter={k} t={refine_t} "
+                                  f"|g|_pre={gn_pre.get(nm, 0.0):.5f} "
+                                  f"applied={nm in active_names} c={c}")
+
+                    robot_future = robot_future.detach() - step
 
                 # re-run Phase B with the refined robot trajectory
                 robot_clean_window = torch.cat([robot_history_norm, robot_future.detach()], dim=1)
                 object_future = self._denoise_object_full(
                     model, target_history_norm, robot_clean_window, skill_token,
-                    goal_pose, target_pose, robot_pose, scene_tokens, scene_kpm, generator=generator,
+                    goal_pose, target_pose, robot_pose, scene_dict, generator=generator,
                 )
 
-        return robot_future, object_future
+            return robot_future, object_future
+        
+        return robot_future, None

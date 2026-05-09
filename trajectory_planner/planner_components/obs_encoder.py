@@ -38,6 +38,125 @@ class ResBlock(nn.Module):
         return out
 
 
+class MixerBlock(nn.Module):
+    """
+    from: https://github.com/ZhengYinan-AIR/Diffusion-Planner/blob/main/diffusion_planner/model/module/mixer.py
+    """
+    def __init__(self, tokens_mlp_dim, channels_mlp_dim, dropout):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(channels_mlp_dim)
+        self.channels_mlp = nn.Sequential(
+            nn.Linear(channels_mlp_dim, channels_mlp_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(channels_mlp_dim, channels_mlp_dim),
+            nn.Dropout(dropout)
+        )
+        self.norm2 = nn.LayerNorm(channels_mlp_dim)
+        self.tokens_mlp = nn.Sequential(
+            nn.Linear(tokens_mlp_dim, tokens_mlp_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(tokens_mlp_dim, tokens_mlp_dim),
+            nn.Dropout(dropout)
+        )
+
+    def forward(self, x):
+        # ! Come back and check shapes here
+        y = self.norm1(x)
+        y = y.permute(0, 2, 1)
+        y = self.tokens_mlp(y)
+        y = y.permute(0, 2, 1)
+        x = x + y
+        y = self.norm2(x)
+        return x + self.channels_mlp(y)
+    
+    
+class BoxPoseMixerEncoder(nn.Module):
+    """
+    Per box MLP projection + MLP-mixer for cross box reasoning 
+    """
+    def __init__(self, box_pose_dim, D, N_boxes, mixer_depth=2, dropout=0.1):
+        super().__init__()
+        self.per_box_proj = nn.Sequential(
+            nn.Linear(box_pose_dim, D), 
+            nn.GELU(), 
+            nn.Dropout(dropout), 
+            nn.Linear(D, D),
+            nn.Dropout(dropout)
+        )
+        self.mixer_blocks = nn.ModuleList([
+            MixerBlock(tokens_mlp_dim=N_boxes, channels_mlp_dim=D, dropout=dropout) for _ in range(mixer_depth)
+        ])
+        self.norm = nn.LayerNorm(D)
+    
+    def forward(self, box_poses, box_mask):
+        """
+        args:
+            - box_poses: (B, N_boxes, n_obs_steps * box_pose_dim)
+            - box_mask: (B, N_boxes) -> True for valid, False for an nan that was added for padding 
+        # ! IMP: be sure to replace nans with 0s before passing the box poses in
+        """
+
+        x = self.per_box_proj(box_poses)
+        x = x * box_mask.unsqueeze(-1)  # apply mask before and after each block 
+
+        for block in self.mixer_blocks:
+            x = block(x)
+            x = x * box_mask.unsqueeze(-1)
+        
+        return self.norm(x)
+
+
+class StaticMapEncoder(nn.Module):
+    """
+    encoder for the static occupancy map (occupancy + EDT, robot-centric).
+
+    Output: (B, n_tokens, D) for cross-attention.
+
+    "Patch size" is set by downsample in this verison
+
+    Default downsample=2 matches the 2 cm goal tolerance so the cross-attn can
+    distinguish "next to a placed box" from "off by half a box width"
+    """
+    def __init__(self, in_channels=2, D=256, map_size=128, downsample=2):
+        super().__init__()
+        assert map_size % downsample == 0, (
+            f"map_size ({map_size}) must be divisible by downsample ({downsample})"
+        )
+        if downsample == 8:
+            strides = [2, 2, 2]
+        elif downsample == 4:
+            strides = [2, 2, 1]
+        elif downsample == 2:
+            strides = [2, 1, 1]
+        else:
+            raise ValueError(f"unsupported downsample={downsample}, expected 2, 4, or 8")
+
+        self.downsample = downsample
+        self.net = nn.Sequential(
+            ResBlock(in_channels, 32, stride=strides[0]),
+            ResBlock(32, 64, stride=strides[1]),
+            ResBlock(64, D, stride=strides[2]),
+        )
+        n_per_side = map_size // downsample
+        self.n_per_side = n_per_side
+        n_tokens = n_per_side ** 2
+        self.pos_embed = nn.Parameter(torch.zeros(1, n_tokens, D))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+
+    def forward(self, x):
+        """
+        args:
+            - x: (B, C, H, W)
+        returns:
+            - (B, n_tokens, D)
+        """
+        x = self.net(x)
+        x = rearrange(x, "B D H W -> B (H W) D")
+        return x + self.pos_embed
+
+
 class SegmentedMapEncoder(nn.Module):
     """
     encoder for the 3-channel segmented movable map [robot, target_box, goal_slot] (binary, robot-centric)

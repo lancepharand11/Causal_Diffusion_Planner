@@ -29,6 +29,7 @@ zarr structure:
 ! IMP: RGB includes green goal slots (since present at test time) but NO target highlight (no red box), NO goal labels, and NO HUD
 """
 
+import argparse
 import json
 import math
 import os
@@ -54,8 +55,8 @@ class TeleopCollector:
     Pygame teleop loop that records training episodes to zarr.
     """
 
-    def __init__(self, cfg_path=None, save_path=None):
-        self.env = BoxPushTrainingEnv(cfg_path)
+    def __init__(self, cfg_path=None, save_path=None, assignment_strategy="greedy"):
+        self.env = BoxPushTrainingEnv(cfg_path, assignment_strategy=assignment_strategy)
         cfg = self.env.cfg
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -517,6 +518,8 @@ class TeleopCollector:
         clock = pygame.time.Clock()
         render_fps = self.env.render_fps
         obs_interval = int(round(self.env.obs_dt / self.env.render_dt))
+        
+        print(f"******* Using {self.env.assignment_strategy} for subtask decomp *******")
 
         # first episode
         self.env.reset()
@@ -600,5 +603,18 @@ class TeleopCollector:
 
 
 if __name__ == "__main__":
-    collector = TeleopCollector()
+    parser = argparse.ArgumentParser(description="Teleop data collector")
+    parser.add_argument("--cfg_path", type=str, default=None,
+                        help="Path to env config YAML (default: training_offline_methods/config.yaml)")
+    parser.add_argument("--save_path", type=str, default=None,
+                        help="Output zarr path (default: timestamped under cfg.data.save_dir)")
+    parser.add_argument("--assignment", type=str, choices=["greedy", "tsp"], default="tsp",
+                        help="Box-to-goal assignment strategy")
+    args = parser.parse_args()
+
+    collector = TeleopCollector(
+        cfg_path=args.cfg_path,
+        save_path=args.save_path,
+        assignment_strategy=args.assignment,
+    )
     collector.run()

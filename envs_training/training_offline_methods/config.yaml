@@ -51,10 +51,10 @@ goal:
   min_count: 6
   max_count: 10
 
-# Central static obstacle (25% of episodes)
+# Central static obstacle
 static_obstacle:
-  probability: 0.25
-  dims: [0.20, 0.20]     # width x height in meters
+  probability: 0.90  # percent eps w/ it
+  dims: [0.20, 0.50]     # width x height in meters
 
 # Pymunk physics
 sim:
