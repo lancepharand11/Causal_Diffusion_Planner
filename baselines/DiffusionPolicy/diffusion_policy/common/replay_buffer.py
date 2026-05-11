@@ -7,6 +7,8 @@ import numcodecs
 import numpy as np
 from functools import cached_property
 
+# from: https://github.com/real-stanford/diffusion_policy/common/replay_buffer.py
+
 def check_chunks_compatible(chunks: tuple, shape: tuple):
     assert len(shape) == len(chunks)
     for c in chunks:

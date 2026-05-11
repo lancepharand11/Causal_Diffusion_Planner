@@ -2,6 +2,8 @@ import math
 import torch
 import torch.nn as nn
 
+# from: https://github.com/real-stanford/diffusion_policy/model/diffusion/positional_embedding.py
+
 class SinusoidalPosEmb(nn.Module):
     def __init__(self, dim):
         super().__init__()

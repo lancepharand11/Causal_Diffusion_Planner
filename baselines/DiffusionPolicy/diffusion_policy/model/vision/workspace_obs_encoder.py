@@ -4,8 +4,8 @@ WorkspaceObsEncoder — multi-modal obs encoder for the DP baseline.
 Handles all modalities produced by WorkspaceDataset:
 
     image            (B, To, C, H, W)    → per-frame RGB backbone
-    robot_pose       (B, To, 4)          → flattened
-    target_history   (B, n_obs, 2)       → flattened
+    robot_traj       (B, To, 4)          → flattened
+    target_traj      (B, n_obs, 2)       → flattened
     goal_pose        (B, 2)              → passed through
     static_map       (B, 1, H_m, W_m)   → small CNN
     movable_map      (B, 1, H_m, W_m)   → small CNN
@@ -132,8 +132,8 @@ class WorkspaceObsEncoder(ModuleAttrMixin):
         ----------
         obs_dict : dict with keys (after slicing to n_obs_steps where applicable)
             image              (B, To, C, H, W)
-            robot_pose         (B, To, 4)
-            target_history     (B, To, 2)
+            robot_traj         (B, To, 4)
+            target_traj        (B, To, 2)
             goal_pose          (B, 2)
             static_map         (B, 1, H_m, W_m)
             movable_map        (B, 1, H_m, W_m)
@@ -155,17 +155,24 @@ class WorkspaceObsEncoder(ModuleAttrMixin):
         feats.append(rgb_feat.reshape(B, -1))              # (B, To*F)
 
         # ── Robot pose ─────────────────────────────────────────────────
-        feats.append(obs_dict['robot_pose'].reshape(B, -1))   # (B, To*4)
+        feats.append(obs_dict['robot_traj'].reshape(B, -1))   # (B, To*4)
 
-        # ── Target history ─────────────────────────────────────────────
-        feats.append(obs_dict['target_history'].reshape(B, -1))  # (B, To*2)
+        # ── Target trajectory ──────────────────────────────────────────
+        feats.append(obs_dict['target_traj'].reshape(B, -1))  # (B, To*2)
 
         # ── Goal pose ──────────────────────────────────────────────────
         feats.append(obs_dict['goal_pose'])                     # (B, 2)
 
         # ── Occupancy maps ─────────────────────────────────────────────
-        feats.append(self.static_map_enc(obs_dict['static_map'].float()))   # (B, map_feat_dim)
-        feats.append(self.movable_map_enc(obs_dict['movable_map'].float()))  # (B, map_feat_dim)
+        static_map = obs_dict['static_map'].float()
+        if static_map.shape[1] > 1:
+            static_map = static_map.max(dim=1, keepdim=True).values
+        feats.append(self.static_map_enc(static_map))                        # (B, map_feat_dim)
+
+        movable_map = obs_dict['movable_map'].float()
+        if movable_map.shape[1] > 1:
+            movable_map = movable_map.max(dim=1, keepdim=True).values
+        feats.append(self.movable_map_enc(movable_map))                      # (B, map_feat_dim)
 
         # ── Movable positions (zero-out padding slots) ─────────────────
         mov = obs_dict['movable_positions']            # (B, K, To, 2)

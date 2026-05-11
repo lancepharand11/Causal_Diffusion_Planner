@@ -8,6 +8,7 @@ import torch.nn as nn
 from diffusion_policy.common.pytorch_util import dict_apply
 from diffusion_policy.model.common.dict_of_tensor_mixin import DictOfTensorMixin
 
+# from: https://github.com/real-stanford/diffusion_policy/model/common/normalizer.py
 
 class LinearNormalizer(DictOfTensorMixin):
     avaliable_modes = ['limits', 'gaussian']

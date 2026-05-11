@@ -1,6 +1,8 @@
 import torch
 import torch.nn as nn
 
+# from: https://github.com/real-stanford/diffusion_policy/model/common/dict_of_tensor_mixin.py
+
 class DictOfTensorMixin(nn.Module):
     def __init__(self, params_dict=None):
         super().__init__()

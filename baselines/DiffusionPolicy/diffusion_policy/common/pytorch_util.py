@@ -3,6 +3,8 @@ import collections
 import torch
 import torch.nn as nn
 
+# from: https://github.com/real-stanford/diffusion_policy/common/pytorch_util.py
+
 def dict_apply(
         x: Dict[str, torch.Tensor], 
         func: Callable[[torch.Tensor], torch.Tensor]

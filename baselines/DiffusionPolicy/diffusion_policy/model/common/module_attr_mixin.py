@@ -1,5 +1,7 @@
 import torch.nn as nn
 
+# from: https://github.com/real-stanford/diffusion_policy/model/common/module_attr_mixin.py
+
 class ModuleAttrMixin(nn.Module):
     def __init__(self):
         super().__init__()

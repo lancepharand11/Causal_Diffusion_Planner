@@ -6,6 +6,7 @@ import collections
 import numpy as np
 import torch
 
+# from: https://github.com/real-stanford/diffusion_policy/model/common/tensor_util.py
 
 def recursive_dict_list_tuple_apply(x, type_func_dict):
     """

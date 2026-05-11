@@ -3,6 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 # from einops.layers.torch import Rearrange
 
+# from: https://github.com/real-stanford/diffusion_policy/model/diffusion/conv1d_components.py
 
 class Downsample1d(nn.Module):
     def __init__(self, dim):
