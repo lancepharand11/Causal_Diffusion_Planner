@@ -1,4 +1,5 @@
 import os
+import time
 from datetime import datetime
 from typing import Dict
 import numpy as np
@@ -16,6 +17,8 @@ from torch.utils.tensorboard import SummaryWriter
 from einops import rearrange, reduce
 from dataclasses import dataclass
 from diffusers.schedulers.scheduling_ddpm import DDPMScheduler
+from diffusion_policy.policy_components.obs_encoder import ResNet18_mod
+from diffusion_policy.model.vision.workspace_obs_encoder import WorkspaceObsEncoder
 from dataset import Dataset
 
 from diffusion_policy.model.common.normalizer import LinearNormalizer
@@ -36,8 +39,13 @@ class EvalConfig:
     obs_as_global_cond: bool = True
     scheduler_steps: int = 100
     scheduler_beta_schedule: str = "squaredcos_cap_v2"
+    num_train_timesteps:  int = 100
+    num_inference_steps: int = 50
     seed: int = 42
+    action_dim: int = 4
+    k_nearest: int = 3
 class DiffusionUnetImagePolicy(BasePolicy):
+    # from https://github.com/real-stanford/diffusion_policy/blob/main/diffusion_policy/policy/diffusion_unet_image_policy.py
     def __init__(self, 
             shape_meta: dict,
             noise_scheduler: DDPMScheduler,
@@ -51,6 +59,7 @@ class DiffusionUnetImagePolicy(BasePolicy):
             down_dims=(256,512,1024),
             kernel_size=5,
             n_groups=8,
+            k_nearest=3,
             cond_predict_scale=True,
             rank=None,
             local_rank=None,
@@ -125,7 +134,11 @@ class DiffusionUnetImagePolicy(BasePolicy):
         self.n_action_steps = n_action_steps
         self.n_obs_steps = n_obs_steps
         self.obs_as_global_cond = obs_as_global_cond
-        self.kwargs = kwargs
+        self.k_nearest = k_nearest
+        self.n_future_steps = self.horizon - self.n_obs_steps
+        _policy_only_keys = {'seed', 'ddim_eta', 'grad_max_norm', 'n_refine_steps',
+                             'refine_t_frac', 'n_future_steps'}
+        self.kwargs = {k: v for k, v in kwargs.items() if k not in _policy_only_keys}
 
         if num_inference_steps is None:
             num_inference_steps = noise_scheduler.config.num_train_timesteps
@@ -161,16 +174,48 @@ class DiffusionUnetImagePolicy(BasePolicy):
         for k in ('n_obs_steps',):
             arch_hp.pop(k, None)
 
+        act_shape={"action": {"shape": (eval_cfg.action_dim,)}}
+        dataset = Dataset(
+            zarr_path=eval_cfg.zarr_path,
+            horizon=eval_cfg.horizon,
+            n_obs=eval_cfg.n_obs_steps,
+            k_nearest=eval_cfg.k_nearest,
+            pad_before=eval_cfg.n_obs_steps - 1,
+            pad_after=eval_cfg.n_action_steps - 1,
+            seed=eval_cfg.seed,
+            val_ratio=0.1,
+            max_train_episodes=None,
+        )
+        sample = dataset[0]
+        obs = sample["obs"]
+        _, C, H, W  = obs["image"].shape         # (T, C, H, W)
+        _, H_m, W_m  = obs["static_map"].shape    # (1, H_m, W_m)
+
+        observation_space = gym.spaces.Box(low=0, high=255, shape=(C, H, W), dtype=np.uint8)
+        rgb_backbone = ResNet18_mod(observation_space=observation_space)
+        obs_encoder = WorkspaceObsEncoder(
+            rgb_model=rgb_backbone,
+            rgb_feat_dim=64,
+            map_h=H_m,
+            map_w=W_m,
+            n_obs_steps=eval_cfg.n_obs_steps,
+            k_nearest=eval_cfg.k_nearest,
+            n_skills=2,
+            map_feat_dim=64,
+            skill_embed_dim=16,
+            output_dim=512,
+        )
+
         policy = cls(
             noise_scheduler=noise_scheduler,
             n_future_steps=n_future_steps,
             n_obs_steps=eval_cfg.n_obs_steps,
             num_inference_steps=eval_cfg.num_inference_steps,
             seed=eval_cfg.seed,
-            ddim_eta=eval_cfg.ddim_eta,
-            grad_max_norm=eval_cfg.grad_max_norm,
-            n_refine_steps=eval_cfg.n_refine_steps,
-            refine_t_frac=eval_cfg.refine_t_frac,
+            shape_meta=act_shape,
+            obs_encoder=obs_encoder,
+            horizon=eval_cfg.horizon,
+            n_action_steps=eval_cfg.n_action_steps,
             **arch_hp,
         )
 
@@ -194,10 +239,29 @@ class DiffusionUnetImagePolicy(BasePolicy):
             ema_state = _strip_module_prefix(ema_state)
         policy.ema_model.load_state_dict(ema_state)
 
+        if "obs_encoder" in diff_ckpt:
+            enc_state = _to_device(diff_ckpt["obs_encoder"])
+            if trained_DDP:
+                enc_state = _strip_module_prefix(enc_state)
+            policy.obs_encoder.load_state_dict(enc_state)
+
         if "normalizer" in diff_ckpt:
             policy.normalizer.load_state_dict(diff_ckpt["normalizer"])
         else:
             raise ValueError("Expected normalizer to be apart of dict")
+        
+        if "optimizer" in diff_ckpt:
+            optimizer_state = _to_device(diff_ckpt["optimizer"])
+            if trained_DDP:
+                optimizer_state = _strip_module_prefix(optimizer_state)
+            policy.optimizer.load_state_dict(optimizer_state)
+
+        # Backfill aliases added after old checkpoints were saved.
+        # robot_traj/target_traj are fitted on the same data as action/goal_pose.
+        alias_map = {'robot_traj': 'action', 'target_traj': 'goal_pose'}
+        for new_key, src_key in alias_map.items():
+            if new_key not in policy.normalizer.params_dict and src_key in policy.normalizer.params_dict:
+                policy.normalizer.params_dict[new_key] = policy.normalizer.params_dict[src_key]
 
         policy.normalizer.to(policy.device)
 
@@ -220,25 +284,20 @@ class DiffusionUnetImagePolicy(BasePolicy):
             device=condition_data.device,
             generator=generator)
     
-        # set step values
         scheduler.set_timesteps(self.num_inference_steps)
 
         for t in scheduler.timesteps:
-            # 1. apply conditioning
             trajectory[condition_mask] = condition_data[condition_mask]
 
-            # 2. predict model output
             model_output = model(trajectory, t, 
                 local_cond=local_cond, global_cond=global_cond)
 
-            # 3. compute previous image: x_t -> x_t-1
             trajectory = scheduler.step(
                 model_output, t, trajectory, 
                 generator=generator,
                 **kwargs
                 ).prev_sample
         
-        # finally make sure conditioning is enforced
         trajectory[condition_mask] = condition_data[condition_mask]        
 
         return trajectory
@@ -274,7 +333,7 @@ class DiffusionUnetImagePolicy(BasePolicy):
         To = self.n_obs_steps
         if getattr(self.obs_encoder, 'handles_temporal', False):
             # Time-series fields have a leading T dimension; snapshot fields don't.
-            _TIME_SERIES = {'image', 'robot_pose', 'target_history'}
+            _TIME_SERIES = {'image', 'robot_traj', 'target_traj'}
             this_nobs = {
                 k: (v[:, :To] if k in _TIME_SERIES else v)
                 for k, v in nobs.items()
@@ -295,7 +354,7 @@ class DiffusionUnetImagePolicy(BasePolicy):
         """
         assert 'past_action' not in obs_dict # not implemented yet
         # normalize input
-        nobs = self._normalize_obs(obs_dict)
+        nobs = self._normalize_obs(obs_dict['obs']) # don't normalize actions
         value = next(v for k, v in nobs.items() if k not in self._SKIP_NORM)
         B, To = value.shape[:2]
         T = self.horizon
@@ -303,7 +362,6 @@ class DiffusionUnetImagePolicy(BasePolicy):
         Do = self.obs_feature_dim
         To = self.n_obs_steps
 
-        # build input
         device = self.device
 
         # handle different ways of passing observation
@@ -362,27 +420,23 @@ class DiffusionUnetImagePolicy(BasePolicy):
                             # guidance params
                             apply_guidance: bool = False,
                             image = None
-                            ):
-        robot_xy = robot_history_norm[:, 0, :2]
-        robot_angle = robot_history_norm[:, 0, 2]
-        robot_4d = np.stack([robot_xy[:, 0], robot_xy[:, 1],
-                             np.sin(robot_angle), np.cos(robot_angle)], axis=-1)  # (N, 4)
+                            ): # TOOD: same thing as act without normalizing
+        # robot_history_norm / target_history_norm / movable_positions are pre-normalized
+        # by the caller.  Only normalize the fields that haven't been touched yet.
+        to_norm = {'goal_pose': goal_pose, 'static_map': static_map, 'movable_map': movable_map}
+        if image is not None:
+            to_norm['image'] = image
+        nobs_partial = self.normalizer.normalize(to_norm)
 
-        obs_dict = {
-            'obs': {
-                'image': image,                 # (T, C, H, W)
-                'robot_pose': robot_4d,         # (T, 4)
-                'target_history': target_history_norm,  # (n_obs, 2)
-                'goal_pose': goal_pose,                # (2,)
-                'static_map': static_map,       # (1, H, W)
-                'movable_map': movable_map,     # (1, H, W)
-                'movable_positions': movable_positions,    # (K, n_obs, 2)
-                'box_mask': box_mask,           # (K,)
-                'skill_token': skill_token,
-            },
-            'action': robot_4d
+        nobs = {
+            **nobs_partial,
+            'robot_traj': robot_history_norm,       # (B, To, 4) pre-normalized
+            'target_traj': target_history_norm,     # (B, To, 2) pre-normalized
+            'movable_positions': movable_positions, # (B, K, To, 2) pre-normalized
+            'box_mask': box_mask,
+            'skill_token': skill_token,
         }
-        nobs = self._normalize_obs(obs_dict) # TOOD: dict should already be normalized SKIP THIS
+
         value = next(v for k, v in nobs.items() if k not in self._SKIP_NORM)
         B, To = value.shape[:2]
         T = self.horizon
@@ -418,98 +472,71 @@ class DiffusionUnetImagePolicy(BasePolicy):
             **self.kwargs)
         
         # unnormalize prediction
-        naction_pred = nsample[...,:Da] # TODO: unnormalize happens outside of this
+        naction_pred = nsample[...,:Da] # TODO: rename this
         return naction_pred, None
 
-    # DO NOT USE, check envs_test/multi_box_test_env.py
-    def evaluate(
-        self,
-        cls, 
-        model_path: str,
-        num_eps: int, 
-        trained_DDP : bool,
-        env_type="area-clearing-v0", 
-        config=None,
-        eval_cfg=EvalConfig(),
-    ):
-            
-        assert eval_cfg.n_action_steps <= eval_cfg.horizon - (eval_cfg.n_obs_steps - 1), "Need to follow: n_action_steps <= horizon - (n_obs_steps - 1)"
-        
-        # set seeds
-        np.random.seed(eval_cfg.seed)
-        torch.manual_seed(eval_cfg.seed)
-        torch.cuda.manual_seed_all(eval_cfg.seed)   
-        
-        # config env
-        env = gym.make(env_type, config)
-        env = env.unwrapped
-            
-        # load policy
-        policy, _ = cls.from_checkpoint(model_path, eval_cfg, trained_DDP=trained_DDP)
-        
-        def count_params(module : torch.nn.Module):
-            total = sum(p.numel() for p in module.parameters() if p.requires_grad)
-            return total
-        
-        print(f"Total number of params (Encoder + UNet): {count_params(policy.model) + count_params(policy.obs_encoder)}")
-        
-        # put policy in eval mode
-        policy.model.eval()
-        policy.obs_encoder.eval()
-        policy.ema_model.eval()
-            
-        # metric = TaskDrivenMetric(alg_name="Diffusion_Policy", robot_mass=env.cfg.agent.mass)
-        rewards_list = []
-        
-        # need to collect To observations first
-        To = policy.n_obs_steps
+    def evaluate(self, num_eps: int, env=None):
+        """
+        Run num_eps episodes with the trained policy. Returns per-episode lists of
+        (success, num_boxes_placed, episode_length, episode_reward, hit_placed_during_episode)
+        plus the algorithm name.
+        """
+        if env is None:
+            from envs_training.training_offline_methods.env import BoxPushTrainingEnv
+            env = BoxPushTrainingEnv()
+
+        self.model.eval()
+        self.obs_encoder.eval()
+        self.ema_model.eval()
+
+        To = self.n_obs_steps
         obs_buffer = deque(maxlen=To)
-        
-        for eps in range(num_eps):
-            print(f"Episode #{eps + 1}")
-            obs, info = env.reset(eval_cfg.seed)
-            # metric.reset(info)
-                
+
+        successes = []
+        boxes_placed = []
+        episode_lengths = []
+        episode_rewards = []
+        hit_placed_flags = []
+
+        for eps_idx in range(num_eps):
+            print(f"Diffusion Policy eval progress: {eps_idx} / {num_eps}")
+            obs, info = env.reset()
             done = truncated = False
-            eps_reward = 0.0 
-            
-            # ! Just append the first obs To times (may need to change this?)
-            # ! maybe do random walks To times in the beginning? 
+            ep_reward = 0.0
+            n_goals = len(env.goal_slots)
+            hit_in_ep = False
+
             for _ in range(To):
                 obs_buffer.append(obs)
-                
-            while True:
-                obs_stack = np.stack(obs_buffer, axis=0)  # shape: (To, H, W, C)
-                obs_stack = torch.from_numpy(obs_stack).to(device=policy.device)
-                obs_stack = rearrange(obs_stack, "t h w c -> t c h w")
-                obs_stack = obs_stack / 255.0  # preprocessing step done in area_clearing_dataset
-                obs_stack = obs_stack[None, ...]  # add batch axis since it's expected 
-                
-                # NOTE: normalizing is handled within policy, so no need to do it here 
-                obs_dict = {"image" : obs_stack}
-                
-                with torch.no_grad():            
-                    action_dict = policy.act(obs_dict=obs_dict)
-                    action = action_dict['action'][0][0]
-                
-                action = action.detach().cpu().numpy()
 
-                obs, reward, terminate, trunc, info = env.step(action)
-                # metric.update(info=info, reward=reward, eps_complete=(terminate or trunc))
-                
-                eps_reward += reward
-                done = terminate
-                truncated = trunc
-                env.render()
-                # add new obs to buffer
+            while not (done or truncated):
+                obs_stack = np.stack(obs_buffer, axis=0)  # (To, H, W, C)
+                obs_stack = torch.from_numpy(obs_stack).to(device=self.device)
+                obs_stack = rearrange(obs_stack, "t h w c -> t c h w")
+                obs_stack = obs_stack / 255.0
+                obs_stack = obs_stack[None, ...]  # (1, To, C, H, W)
+
+                obs_dict = {"image": obs_stack}
+                with torch.no_grad():
+                    action_dict = self.act(obs_dict)
+                    action = action_dict['action'][0][0].detach().cpu().numpy()
+
+                obs, reward, done, truncated, info = env.step(action)
+                ep_reward += reward
+                hit_in_ep = hit_in_ep or info.get("hit_placed_box", False)
                 obs_buffer.append(obs)
-                
-                if done or truncated:
-                    obs_buffer.clear()
-                    rewards_list.append(eps_reward)
-                    break
-            
+
+            placed = info["cumulative_boxes_placed"]
+            success = (placed == n_goals) and not hit_in_ep
+
+            successes.append(int(success))
+            boxes_placed.append(placed)
+            episode_lengths.append(info["step"])
+            episode_rewards.append(ep_reward)
+            hit_placed_flags.append(int(hit_in_ep))
+
         env.close()
+        return successes, boxes_placed, episode_lengths, episode_rewards, "Diffusion Policy"
 
     # ========= training  ============
     def set_normalizer(self, normalizer: LinearNormalizer):
@@ -540,7 +567,6 @@ class DiffusionUnetImagePolicy(BasePolicy):
             nobs_features = nobs_features.unsqueeze(1).expand(-1, horizon, -1)
             cond_data = torch.cat([nactions, nobs_features], dim=-1)
             trajectory = cond_data.detach()
-
         # generate impainting mask
         condition_mask = self.mask_generator(trajectory.shape)
 
@@ -576,6 +602,7 @@ class DiffusionUnetImagePolicy(BasePolicy):
             pred = self.model(noisy_trajectory, timesteps, 
                 local_cond=local_cond, global_cond=global_cond)
             loss = F.mse_loss(pred, target, reduction='none')
+            loss_mask = loss_mask.to(loss.device)
             loss = loss * loss_mask.type(loss.dtype)
             loss = reduce(loss, 'b ... -> b (...)', 'mean')
             loss = loss.mean()
@@ -596,7 +623,6 @@ class DiffusionUnetImagePolicy(BasePolicy):
         Based on https://github.com/real-stanford/diffusion_policy/blob/main/diffusion_policy/workspace/train_diffusion_unet_image_workspace.py
         """
         os.makedirs(chkpoint_dir, exist_ok=True)
-        print("batch size: ", batch_size)
         
         
         if self.rank is not None and self.local_rank is not None:
@@ -619,7 +645,6 @@ class DiffusionUnetImagePolicy(BasePolicy):
 
         normalizer = dataset.get_normalizer()
         num_batches = len(train_dataloader)
-        print(f"Number of batches with batch_size=64: {num_batches}")
 
         # config the validation set
         val_dataset = dataset.get_validation_dataset()
@@ -660,7 +685,6 @@ class DiffusionUnetImagePolicy(BasePolicy):
         # save batch for sampling 
         train_sampling_batch = None
         global_step = 0
-        # best_val = float('inf')
             
         for epoch in range(num_epochs):
             self.model.train()
@@ -670,7 +694,6 @@ class DiffusionUnetImagePolicy(BasePolicy):
             if self.rank is not None:
                 train_sampler.set_epoch(epoch)
             for batch_idx, batch in enumerate(train_dataloader):
-                print("batch idx:", batch_idx)
                 # device transfer
                 batch = dict_apply(batch, lambda x: x.to(device, non_blocking=True))
                 if train_sampling_batch is None:
