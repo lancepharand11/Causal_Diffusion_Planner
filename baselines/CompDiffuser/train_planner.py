@@ -68,12 +68,17 @@ def main():
     parser.add_argument("--num_inference_steps", type=int, default=200)
 
     # chunking hyperparams
+    # training uses fixed-horizon sub-chunks; --K is now only
+    # the *default n_comp* hint stored in the checkpoint for inference.
     parser.add_argument("--K", type=int, default=model_defaults.K,
-                        help="# of chunks per full trajectory (segment between box-placed events)")
+                        help="default n_comp at inference (not used during training)")
     parser.add_argument("--h_o", type=int, default=model_defaults.h_o,
-                        help="overlap length (frames) between adjacent chunks")
-    parser.add_argument("--t_max", type=int, default=None,
-                        help="max chunk length. None = auto from longest training segment")
+                        help="overlap length (frames) between adjacent chunks at inference")
+    parser.add_argument("--horizon", type=int, default=train_defaults.horizon,
+                        help="fixed sub-chunk horizon (frames). t_max in the model is set to this. "
+                             "pick based on avg single-box-delivery length / ~3-4")
+    parser.add_argument("--stride", type=int, default=train_defaults.stride,
+                        help="stride between successive sub-chunks within a segment. None=horizon//4")
 
     # main DiT architecture
     parser.add_argument("--hidden_size", type=int, default=model_defaults.hidden_size)
@@ -107,8 +112,11 @@ def main():
     parser.add_argument("--val_every", type=int, default=train_defaults.val_every)
     parser.add_argument("--val_ratio", type=float, default=train_defaults.val_ratio)
     parser.add_argument("--pin_memory", action="store_true", default=train_defaults.pin_memory)
-    parser.add_argument("--cfg_drop_prob", type=float, default=train_defaults.cfg_drop_prob,
-                        help="per-side prob of dropping the ovlp signal during training")
+   
+    parser.add_argument("--tr_ovlp_prob", type=float, default=train_defaults.tr_ovlp_prob,
+                        help="P(use ovlp | not all-dropped) per side. paper default 0.5")
+    parser.add_argument("--tr_all_drop_prob", type=float, default=train_defaults.tr_all_drop_prob,
+                        help="P(no conditioning at all) per side. paper default 0.15")
 
     # noise scheduler hyperparams (architectural -> must match at eval)
     parser.add_argument("--scheduler_steps", type=int, default=model_defaults.num_train_timesteps)
@@ -136,9 +144,10 @@ def main():
 
     if rank in (0, None):
         print(f"[Config] zarr_path={args.zarr_path}")
-        print(f"[Config] K={args.K}, h_o={args.h_o}, t_max={args.t_max}")
+        print(f"[Config] K(default n_comp)={args.K}, h_o={args.h_o}, horizon={args.horizon}, stride={args.stride}")
         print(f"[Arch] hidden_size={args.hidden_size}, num_layers={args.num_layers}, num_heads={args.num_heads}")
         print(f"[Arch] ovlp_hidden_size={args.ovlp_hidden_size}, ovlp_depth={args.ovlp_depth}, ovlp_num_heads={args.ovlp_num_heads}")
+        print(f"[Train] tr_ovlp_prob={args.tr_ovlp_prob}, tr_all_drop_prob={args.tr_all_drop_prob}")
 
     model_cfg = ModelConfig(
         hidden_size=args.hidden_size,
@@ -155,7 +164,7 @@ def main():
         beta_schedule=args.scheduler_beta_schedule,
         K=args.K,
         h_o=args.h_o,
-        t_max=args.t_max,
+        t_max=None,
     )
 
     train_cfg = TrainConfig(
@@ -174,7 +183,10 @@ def main():
         val_ratio=args.val_ratio,
         seed=args.seed,
         pin_memory=args.pin_memory,
-        cfg_drop_prob=args.cfg_drop_prob,
+        horizon=args.horizon,
+        stride=args.stride,
+        tr_ovlp_prob=args.tr_ovlp_prob,
+        tr_all_drop_prob=args.tr_all_drop_prob,
     )
 
     eval_cfg = EvalConfig(

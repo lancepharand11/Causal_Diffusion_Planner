@@ -12,7 +12,9 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
-from diffusers import DDPMScheduler
+
+from diffusers import DDIMScheduler
+from einops import rearrange
 
 from baselines.CompDiffuser.dataset import Dataset, SKILL_TO_TOKEN
 from baselines.CompDiffuser.model import CompDiffuserDiT
@@ -33,9 +35,9 @@ class ModelConfig:
     # state dim per frame: [robot_x, robot_y, sin, cos, box_x, box_y]
     transition_dim: int = 6
     # main DiT
-    hidden_size: int = 512
-    num_layers: int = 6
-    num_heads: int = 8
+    hidden_size: int = 768
+    num_layers: int = 8
+    num_heads: int = 12
     mlp_ratio: float = 4.0
     dropout: float = 0.10
     # ovlp encoders (CLS-token summary, out_dim = ovlp_hidden_size)
@@ -50,8 +52,10 @@ class ModelConfig:
     beta_schedule: str = "squaredcos_cap_v2"
     # chunking hyperparams
     K: int = 4
-    h_o: int = 8
-    t_max: Optional[int] = None  # filled by train from Dataset
+    h_o: int = 4
+    # t_max = the fixed chunk horizon. Set by train_compdiffuser from Dataset.horizon.
+    # Loaded from checkpoint at inference. Pos embed is sized to this.
+    t_max: Optional[int] = None
 
 
 @dataclass
@@ -72,8 +76,15 @@ class TrainConfig:
     seed: int = 42
     pin_memory: bool = True
 
-    # CFG dropout -> per-side prob of dropping the ovlp signal during training
-    cfg_drop_prob: float = 0.10
+    # fixed sub-chunk horizon
+    horizon: int = 16
+    # stride between successive sub-chunks within a segment -> defaults to horizon // 4.
+    stride: Optional[int] = None
+
+    # with prob tr_all_drop_prob the side has no conditioning at all 
+    # otherwise with prob tr_ovlp_prob use ovlp, else use inpaint.
+    tr_ovlp_prob: float = 0.5
+    tr_all_drop_prob: float = 0.15
 
 
 class CompDiffuser:
@@ -134,12 +145,15 @@ class CompDiffuser:
 
         # ! NOTE: compdiffuser mentions in the Appendix, they train on sample preds even though the algo shows noise preds?
         # so just going with the sample pred
-        self.noise_scheduler = DDPMScheduler(
+        self.noise_scheduler = DDIMScheduler(
             num_train_timesteps=model_cfg.num_train_timesteps,
             beta_schedule=model_cfg.beta_schedule,
             clip_sample=False,
             prediction_type="sample",
+            set_alpha_to_one=True,
         )
+        self.ddim_eta = float(getattr(eval_cfg, "ddim_eta", 0.0))
+        self.var_temp = float(getattr(eval_cfg, "var_temp", 1.0))
 
         self.normalizer = LinearNormalizer()
 
@@ -147,10 +161,15 @@ class CompDiffuser:
         self.model = None
         self.ema_model = None
 
-        # only set True during the inner training loop -> compute_loss reads it
+        # only set True during the inner training loop -> compute_loss reads these
         self.training_mode = False
-        self.cfg_drop_prob = 0.0
-
+        
+        # tr_ovlp_prob: P(use ovlp | not fully dropped) -> not fully dropped means no conditioning at all on this side
+        # tr_all_drop_prob: P(no conditioning at all on this side)
+        # P(use inpat) = (1 - tr_all_drop_prob) * (1 - tr_ovlp_prob)
+        self.tr_ovlp_prob = 0.5
+        self.tr_all_drop_prob = 0.15
+        
         self.g = torch.Generator(device=str(self.device))
         self.g.manual_seed(self.seed + (self.rank or 0))
 
@@ -254,37 +273,49 @@ class CompDiffuser:
         idx_exp = idx[..., None].expand(-1, -1, D)  # (B, h_o, D)
         return torch.gather(x_full, 1, idx_exp)
 
-    def _build_tj_cond(self, traj, t, t_prev, k_idx, valid_len, cfg_drop_prob=0.0):
+    def _build_tj_cond(self, traj, t, t_prev):
         """
-        Build the AR conditioning:
-            st_ovlp = tau_hat^(t-1)[0:h_o] -> previous chunk at t-1
-            end_ovlp = tau_hat^t[T-h_o:T] -> next chunk at t
-        doesn't use the full traj chunk, just the overlapping part as mentioned in Appendix E1
-    
-        boundary handling (k=0 and k=K-1) flips inpaint flag + structurally drops the ovlp on that side
+        randomized conditioning:
+
+        For each batch sample, on EACH side independently:
+            - With prob tr_all_drop_prob -> drop everything (no condition)
+            - Else with prob tr_ovlp_prob -> use neighbor-overlap conditioning
+            - Else (= 1 - tr_ovlp_prob) -> use inpaint conditioning
+
+        Inpaint values come from the SUB-CHUNK's own boundary frames (q_s = traj[:,0],
+        q_g = traj[:, T-1])
+            - The inpaint OVERWRITE into x_t done in compute_loss
+
+        Returns tj_cond dict with the same keys the model expects.
         """
         device = traj.device
         B = traj.shape[0]
 
-        is_first = (k_idx == 0)
-        is_last = (k_idx == self.K - 1)
+        # per-side decisions
+        st_all_drop = torch.rand(B, device=device, generator=self.g) < self.tr_all_drop_prob
+        end_all_drop = torch.rand(B, device=device, generator=self.g) < self.tr_all_drop_prob
 
+        st_use_ovlp = torch.rand(B, device=device, generator=self.g) < self.tr_ovlp_prob
+        end_use_ovlp = torch.rand(B, device=device, generator=self.g) < self.tr_ovlp_prob
+
+        # mutually exclusive: not-ovlp -> inpat (unless dropped entirely)
+        st_use_inpat = (~st_use_ovlp) & (~st_all_drop)
+        end_use_inpat = (~end_use_ovlp) & (~end_all_drop)
+        st_use_ovlp = st_use_ovlp & (~st_all_drop)
+        end_use_ovlp = end_use_ovlp & (~end_all_drop)
+
+        # ovlp_traj is "another independent noisy version of the same chunk's
+        # boundary frames" per Appendix E1. 
+        #   -> so just noise traj and slice
         x_t_minus_1, _ = self._add_noise_at(traj, t_prev)
-        x_t, _ = self._add_noise_at(traj, t)
+        x_t_for_ovlp, _ = self._add_noise_at(traj, t)
 
-        st_ovlp_traj = x_t_minus_1[:, :self.h_o]  # (B, h_o, 6)
-        end_ovlp_traj = self._slice_back_overlap(x_t, valid_len)  # (B, h_o, 6)
-
-        # CFG dropout on each side (random) + structural drop on no-neighbor side
-        if cfg_drop_prob > 0:
-            st_cfg_drop = torch.rand(B, device=device, generator=self.g) < cfg_drop_prob
-            end_cfg_drop = torch.rand(B, device=device, generator=self.g) < cfg_drop_prob
-        else:
-            st_cfg_drop = torch.zeros(B, device=device, dtype=torch.bool)
-            end_cfg_drop = torch.zeros(B, device=device, dtype=torch.bool)
-
-        st_ovlp_is_drop = st_cfg_drop | is_first
-        end_ovlp_is_drop = end_cfg_drop | is_last
+        st_ovlp_traj = x_t_minus_1[:, :self.h_o]
+        end_ovlp_traj = x_t_for_ovlp[:, -self.h_o:]
+        
+        # ovlp_is_drop = True whenever ovlp is NOT being used on this side
+        st_ovlp_is_drop = ~st_use_ovlp
+        end_ovlp_is_drop = ~end_use_ovlp
 
         return {
             'st_ovlp_traj': st_ovlp_traj,
@@ -293,15 +324,18 @@ class CompDiffuser:
             'end_ovlp_traj': end_ovlp_traj,
             'end_ovlp_t': t.float(),
             'end_ovlp_is_drop': end_ovlp_is_drop,
-            'is_st_inpat': is_first,
-            'is_end_inpat': is_last,
+            'is_st_inpat': st_use_inpat,
+            'is_end_inpat': end_use_inpat,
         }
 
     # ********* loss *********
     def compute_loss(self, batch, model=None):
         """
-        denoising loss with AR-style conditioning. box loss is masked to
-        PushBoxToGoal frames only.
+        Each batch element is one sub-chunk of length self.t_max (this is the fixed horizon, no
+        padding)
+        
+        NOTE: At inpaint positions the boundary frame in x_t is OVERWRITTEN with the clean traj value, and the
+        loss at those positions is zeroed (different from normal inpainting)
 
         returns: total_loss, robot_loss, box_loss, robot_loss_per_feat (4,)
         """
@@ -309,137 +343,158 @@ class CompDiffuser:
         if model is None:
             model = self.model
 
-        traj = batch['traj'].float()                # (B, t_max, 6)
-        valid_len = batch['valid_len'].long()       # (B,)
-        k_idx = batch['k_idx'].long()               # (B,)
-        skill_token = batch['skill_token'].long()   # (B, t_max)
+        traj = batch['traj'].float()  # (B, T, 6) where T == self.t_max
+        skill_token = batch['skill_token'].long()  # (B, T)
 
         nbatch = self.normalizer.normalize({'traj': traj})
         traj = nbatch['traj']
 
-        B, T_max, _ = traj.shape
-        valid_mask = self._build_valid_mask(valid_len, T_max)
+        B, T, _ = traj.shape
+        # ! No padding -> valid_mask is all True
+        # kept in case I need to add the mask again
+        valid_mask = torch.ones(B, T, dtype=torch.bool, device=device)
 
-        # sample t in [1, T_max_diff) so t_prev = t-1 stays >= 0
+        # Sample t in [0, T_train) and clamp t_prev to >= 0
         T_max_diff = self.noise_scheduler.config.num_train_timesteps
-        t = torch.randint(1, T_max_diff, (B,), device=device).long()
-        t_prev = t - 1
+        t = torch.randint(0, T_max_diff, (B,), device=device).long()
+        t_prev = (t - 1).clamp(min=0)
 
-        # noise tau at level t -> denoising target
         x_t, _ = self._add_noise_at(traj, t)
+        tj_cond = self._build_tj_cond(traj, t, t_prev)
 
-        cfg_drop = self.cfg_drop_prob if self.training_mode else 0.0
-        tj_cond = self._build_tj_cond(traj, t, t_prev, k_idx, valid_len, cfg_drop_prob=cfg_drop)
+        # ! Clean overwrite at inpaint positions
+        is_st_inpat = tj_cond['is_st_inpat']   # (B,)
+        is_end_inpat = tj_cond['is_end_inpat']  # (B,)
+        if is_st_inpat.any():
+            x_t[is_st_inpat, 0, :] = traj[is_st_inpat, 0, :]
+        if is_end_inpat.any():
+            x_t[is_end_inpat, T - 1, :] = traj[is_end_inpat, T - 1, :]
 
         with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
-            x0_pred = model(x_t, t.float(), valid_mask, tj_cond)  # (B, t_max, 6)
+            x0_pred = model(x_t, t.float(), valid_mask, tj_cond)  # (B, T, 6)
 
             r_pred, b_pred = self._split_robot_box(x0_pred)
             r_target, b_target = self._split_robot_box(traj)
 
-            robot_se = (r_pred - r_target) ** 2  # (B, t_max, 4)
-            box_se = (b_pred - b_target) ** 2  # (B, t_max, 2)
+            robot_se = (r_pred - r_target) ** 2
+            box_se = (b_pred - b_target) ** 2
 
-            v_mask_f = valid_mask.float()  # (B, t_max)
+            # All frames valid -> just zero out the inpainted boundary positions
+            frame_mask = torch.ones(B, T, device=device, dtype=torch.float32)
+            if is_st_inpat.any():
+                frame_mask[is_st_inpat, 0] = 0.0
+            if is_end_inpat.any():
+                frame_mask[is_end_inpat, T - 1] = 0.0
 
-            # box mask -> only PushBoxToGoal frames (box is stationary during navigateTo)
+            # box mask -> only PushBoxToGoal frames (box is stationary during NavigateTo)
             box_skill_mask = (skill_token == PUSH_TOKEN).float()
-            box_frame_mask = v_mask_f * box_skill_mask
+            box_frame_mask = frame_mask * box_skill_mask
 
             robot_mse_per_frame = robot_se.mean(dim=-1)
             box_mse_per_frame = box_se.mean(dim=-1)
 
-            robot_loss = (robot_mse_per_frame * v_mask_f).sum() / v_mask_f.sum().clamp(min=1)
+            robot_loss = (robot_mse_per_frame * frame_mask).sum() / frame_mask.sum().clamp(min=1)
             box_loss = (box_mse_per_frame * box_frame_mask).sum() / box_frame_mask.sum().clamp(min=1)
             loss = robot_loss + box_loss
 
             robot_loss_per_feat = (
-                robot_se * v_mask_f[..., None]
-            ).sum(dim=(0, 1)) / v_mask_f.sum().clamp(min=1)  # (4,)
+                robot_se * frame_mask[..., None]
+            ).sum(dim=(0, 1)) / frame_mask.sum().clamp(min=1)  # (4,)
 
         return loss, robot_loss, box_loss, robot_loss_per_feat
 
     # ********* inference *********
     @torch.no_grad()
-    def sample_future_poses(self, q_s, q_g, T_per_chunk, K=None, model=None,
-                            cfg_scale: float = 0.0):
+    def sample_future_poses(self, q_s, q_g, n_comp=None, b_s=40, top_n=5,
+                            model=None, cfg_scale: float = 2.0,
+                            return_candidates: bool = False):
         """
-        Generate K composed chunks w/ autoregressive sampling 
-            - then merge into one trajectory (seen in Appendix E2 of the paper -> exponential blending)
-            - force box predictions to chunk-start value during NavigateTo frames
+        Compose n_comp chunks with AR sampling, drawing b_s (batch_Size) joint candidate
+        trajectories in parallel. 
+            - Score each candidate by total seam-overlap distance (lower = chunks agree better at the joins -> smoother blend),
+            keep the top-N, intra-candidate exp-blend each, return the best (follows roughy compdiff repo)
+
+        Chunk length is fixed at self.t_max (= training horizon)
 
         args:
-            - q_s: (6,) full-plan start state in WORLD frame ! UNNORMALIZED
-            - q_g: (6,) full-plan goal state in WORLD frame ! UNNORMALIZED
-            - T_per_chunk: length per chunk (must be <= t_max)
-            - K: # of chunks
-            - cfg_scale: guidance weight
+            - q_s, q_g: (6,) start / goal state in WORLD frame, UNNORMALIZED
+            - n_comp: # of chunks to compose
+            - b_s: # of joint candidate trajectories sampled in parallel
+            - top_n: # of best-by-seam-distance candidates to keep + blend
+            - cfg_scale: CFG guidance weight
+            - return_candidates: also return blended top-N + their seam scores
 
         returns:
-            - tau_comp: (L_comp, 6) merged trajectory (world frame)
-            - tau_chunks: (K, t_max, 6) raw per-chunk samples (world frame)
-            - valid_lens: (K,) per-chunk valid length
+            - tau_comp: (L_comp, 6) best merged trajectory (world frame, unnorm)
+            - best_chunks: (n_comp, t_max, 6) raw chunks of the best candidate
+            - valid_lens: (n_comp,) per-chunk valid length (all == t_max here)
+            - (opt) blended_topn: (top_n, L_comp, 6)
+            - (opt) seam_topn: (top_n,) seam distances (ascending)
         """
         device = self.device
-        
+
         if model is None:
             model = self.ema_model
         model.eval()
-        
-        if K is None:
-            K = self.K
-        
-        T = int(T_per_chunk)
-        assert T <= self.t_max, f"T_per_chunk={T} > t_max={self.t_max}"
-        assert T > self.h_o
+
+        if n_comp is None:
+            n_comp = self.K
+        assert n_comp >= 1
+        assert top_n <= b_s
+
+        T = self.t_max
+        h_o = self.h_o
+        D = self.transition_dim
 
         q_s_n = self._normalize_single_frame(q_s.to(device))
         q_g_n = self._normalize_single_frame(q_g.to(device))
 
-        # init K chunks as Gaussian noise, padded to t_max
-        x_chunks = torch.zeros(K, self.t_max, self.transition_dim, device=device)
-        x_chunks[:, :T] = torch.randn(K, T, self.transition_dim, device=device, generator=self.g)
-        valid_lens = torch.full((K,), T, device=device, dtype=torch.long)
-        valid_mask = self._build_valid_mask(valid_lens, self.t_max)
+        # x_chunks -> each chunk has b_s parallel cands
+        x_chunks = self.var_temp * torch.randn(
+            n_comp, b_s, T, D, device=device, generator=self.g, dtype=torch.float32
+        )
+        valid_lens_per_chunk = torch.full((n_comp,), T, device=device, dtype=torch.long)
+        valid_lens_per_b = torch.full((b_s,), T, device=device, dtype=torch.long)
+        valid_mask = self._build_valid_mask(valid_lens_per_b, self.t_max)  # (b_s, t_max)
 
         self.noise_scheduler.set_timesteps(self.num_inference_steps, device=device)
 
+        true_b = torch.ones(b_s, dtype=torch.bool, device=device)
+        false_b = torch.zeros(b_s, dtype=torch.bool, device=device)
+
         for t_int in self.noise_scheduler.timesteps:
             t_int = int(t_int)
-            t_prev = max(int(self.noise_scheduler.previous_timestep(t_int)), 0)
+            t_prev = max(t_int - 1, 0)
 
-            # AR sampling
-            for k in range(K):
-                x_k = x_chunks[k:k+1]
-                vm_k = valid_mask[k:k+1]
+            for k in range(n_comp):
+                x_k = x_chunks[k]  # (b_s, t_max, D)
 
-                # st_ovlp = tau_{k-1} at t_prev (already denoised this step) or zero+drop if k=0
                 if k == 0:
-                    st_ovlp_traj = torch.zeros(1, self.h_o, self.transition_dim, device=device)
-                    is_st_inpat = torch.tensor([True], device=device)
-                    st_ovlp_is_drop = torch.tensor([True], device=device)
+                    st_ovlp_traj = torch.zeros(b_s, h_o, D, device=device)
+                    is_st_inpat = true_b
+                    st_ovlp_is_drop = true_b
                 else:
-                    st_ovlp_traj = self._slice_back_overlap(x_chunks[k-1:k], valid_lens[k-1:k])
-                    is_st_inpat = torch.tensor([False], device=device)
-                    st_ovlp_is_drop = torch.tensor([False], device=device)
-                st_ovlp_t = torch.full((1,), float(t_prev), device=device)
+                    st_ovlp_traj = self._slice_back_overlap(x_chunks[k - 1], valid_lens_per_b)
+                    is_st_inpat = false_b
+                    st_ovlp_is_drop = false_b
+                st_ovlp_t = torch.full((b_s,), float(t_prev), device=device)
 
-                # end_ovlp = tau_{k+1} at t_int (not yet denoised) or zero+drop if k=K-1
-                if k == K - 1:
-                    end_ovlp_traj = torch.zeros(1, self.h_o, self.transition_dim, device=device)
-                    is_end_inpat = torch.tensor([True], device=device)
-                    end_ovlp_is_drop = torch.tensor([True], device=device)
+                if k == n_comp - 1:
+                    end_ovlp_traj = torch.zeros(b_s, h_o, D, device=device)
+                    is_end_inpat = true_b
+                    end_ovlp_is_drop = true_b
                 else:
-                    end_ovlp_traj = x_chunks[k+1:k+2, :self.h_o]  # don't need to worry about padding since real data in chunk exists between 0, T_per_chunk
-                    is_end_inpat = torch.tensor([False], device=device)
-                    end_ovlp_is_drop = torch.tensor([False], device=device)
-                end_ovlp_t = torch.full((1,), float(t_int), device=device)
+                    end_ovlp_traj = x_chunks[k + 1, :, :h_o]
+                    is_end_inpat = false_b
+                    end_ovlp_is_drop = false_b
+                end_ovlp_t = torch.full((b_s,), float(t_int), device=device)
 
-                # inpaint q_s or q_g into the noisy chunk before forward
                 if k == 0:
-                    x_k = self._inpaint_at(x_k, q_s_n, t_int, slot=0, valid_lens=valid_lens[k:k+1])
-                if k == K - 1:
-                    x_k = self._inpaint_at(x_k, q_g_n, t_int, slot=-1, valid_lens=valid_lens[k:k+1])
+                    x_k = self._inpaint_at(x_k, q_s_n, t_int, slot=0,
+                                           valid_lens=valid_lens_per_b)
+                if k == n_comp - 1:
+                    x_k = self._inpaint_at(x_k, q_g_n, t_int, slot=-1,
+                                           valid_lens=valid_lens_per_b)
 
                 tj_cond = {
                     'st_ovlp_traj': st_ovlp_traj,
@@ -451,20 +506,95 @@ class CompDiffuser:
                     'is_st_inpat': is_st_inpat,
                     'is_end_inpat': is_end_inpat,
                 }
-                t_batch = torch.tensor([float(t_int)], device=device)
-                eps_pred = self._cfg_forward(model, x_k, t_batch, vm_k, tj_cond, cfg_scale)
+                t_batch = torch.full((b_s,), float(t_int), device=device)
+                sample_pred = self._cfg_forward(model, x_k, t_batch, valid_mask, tj_cond, cfg_scale)
 
-                step_out = self.noise_scheduler.step(eps_pred, t_int, x_k, generator=self.g)
-                x_chunks[k] = step_out.prev_sample.squeeze(0)
+                step_out = self.noise_scheduler.step(
+                    sample_pred, t_int, x_k, eta=self.ddim_eta, generator=self.g
+                )
+                x_chunks[k] = step_out.prev_sample
 
-        x_unnorm = self.normalizer.unnormalize({'traj': x_chunks})['traj']
+        # post-loop hard pin of q_s / q_g
+        x_chunks[0, :, 0, :] = q_s_n
+        last_vl = int(valid_lens_per_b[0].item())
+        x_chunks[n_comp - 1, :, last_vl - 1, :] = q_g_n
 
-        # mask box predictions during NavigateTo
-        x_unnorm = self._mask_box_during_navigate_to(x_unnorm, valid_lens)
+        # unnormalize, flatten for the normalizer
+        x_flat = rearrange(x_chunks, "n_comp b_s T D -> (n_comp b_s) T D")
+        x_unnorm_flat = self.normalizer.unnormalize({'traj': x_flat})['traj']
+        x_unnorm = rearrange(x_unnorm_flat, "(n_comp b_s) T D -> n_comp b_s T D", n_comp=n_comp)
 
-        # merge with exponential blending
-        tau_comp = self._merge_chunks(x_unnorm, valid_lens)
-        return tau_comp, x_unnorm, valid_lens
+        # ! score BEFORE box inpaint -> seam distance reflects raw model agreement
+        # masking would artificially lower seam dist on the box dim
+        seam_dist = self._compute_seam_distance(x_unnorm, valid_lens_per_chunk)  # (b_s,)
+        sort_idx = torch.argsort(seam_dist)
+        top_idx = sort_idx[:top_n]
+
+        # apply box inpaint AFTER scoring
+        x_unnorm_masked = self._inpaint_box_during_navigate_to(
+            x_unnorm, valid_lens_per_chunk
+        )
+
+        # exp blend for each top-N cand
+        blended_topn = []
+        for ci in top_idx.tolist():
+            chunks_ci = x_unnorm_masked[:, ci]
+            merged = self._merge_chunks(chunks_ci, valid_lens_per_chunk)  # (L_comp, D)
+            blended_topn.append(merged)
+        blended_topn = torch.stack(blended_topn, dim=0)
+
+        # pick best
+        tau_comp = blended_topn[0]
+        best_ci = int(top_idx[0].item())
+        best_chunks = x_unnorm_masked[:, best_ci]  # (n_comp, t_max, D)
+
+        if return_candidates:
+            return tau_comp, best_chunks, valid_lens_per_chunk, blended_topn, seam_dist[top_idx]
+        return tau_comp, best_chunks, valid_lens_per_chunk
+
+    def _compute_seam_distance(self, x_chunks, valid_lens):
+        """
+        Total seam overlap distance per candidate
+        
+        args: 
+            - x_chunks: (n_comp, b_s, t_max, D), unnormalized
+            - valid_lens: (n_comp,), uniform
+        
+        returns: (b_s,): total seam overlap per candidate (lower = better since chunks agree more on the overlap parts) 
+        """
+        n_comp, b_s, _, _ = x_chunks.shape
+        T = int(valid_lens[0].item())
+        assert (valid_lens == T).all()
+        
+        seam = torch.zeros(b_s, device=x_chunks.device, dtype=x_chunks.dtype)
+        
+        for k in range(n_comp - 1):
+            prev_tail = x_chunks[k, :, T - self.h_o:T, :]  # (b_s, h_o, ...)
+            next_head = x_chunks[k + 1, :, :self.h_o, :]  # (b_s, h_o, ...)
+            diff = prev_tail - next_head
+            seam = seam + torch.norm(diff.reshape(b_s, -1), dim=-1)
+        return seam
+
+    def _inpaint_box_during_navigate_to(self, x, valid_lens, contact_thresh=0.1):
+        """
+        inpaints the current box position if the current skill is (roughly) a navigateTo 
+        """
+        n_comp, b_s, _, _ = x.shape
+        out = x.clone()
+        
+        for k in range(n_comp):
+            vl = int(valid_lens[k].item())
+            
+            for b in range(b_s):
+                init_box = out[k, b, 0, 4:6].clone()
+                for i in range(vl):
+                    d = torch.norm(out[k, b, i, :2] - init_box)
+                    if d > contact_thresh:
+                        out[k, b, i, 4:6] = init_box
+                    else:
+                        break
+        
+        return out
 
     def _normalize_single_frame(self, x):
         """(D,) -> normalized via 'traj' normalizer (treats as 1-frame traj)"""
@@ -473,27 +603,23 @@ class CompDiffuser:
 
     def _inpaint_at(self, x, value, t_int, slot, valid_lens):
         """
-        replace x at position slot (0 = first, -1 = last valid) with value + noise_at_t
+        Replace x at position slot (0 = first, -1 = last valid) with the CLEAN value
             - handles padded chunks using valid_lens
+            - matches training behavior 
+            - t_int (unused now)
         """
         device = x.device
         B = x.shape[0]
-        
-        eps = torch.randn(B, self.transition_dim, device=device, generator=self.g, dtype=x.dtype)
-        t_batch = torch.full((B,), int(t_int), device=device, dtype=torch.long)
-        v_noised = self.noise_scheduler.add_noise(
-            value[None, :].expand(B, -1).unsqueeze(1),  # (B, 1, 6)
-            eps.unsqueeze(1),
-            t_batch,
-        ).squeeze(1)  # (B, 6)
+
+        v_clean = value[None, :].expand(B, -1).to(dtype=x.dtype, device=device)  # (B, 6)
 
         x_out = x.clone()
         if slot == 0:
-            x_out[:, 0, :] = v_noised
+            x_out[:, 0, :] = v_clean
         elif slot == -1:
             for b in range(B):
                 vl = int(valid_lens[b].item())
-                x_out[b, vl - 1, :] = v_noised[b]
+                x_out[b, vl - 1, :] = v_clean[b]
         else:
             raise ValueError(f"slot must be 0 or -1, got {slot}")
         return x_out
@@ -568,20 +694,24 @@ class CompDiffuser:
     # ********* training *********
     def train_compdiffuser(self, cfg: TrainConfig):
         os.makedirs(cfg.ckpt_dir, exist_ok=True)
-        self.cfg_drop_prob = cfg.cfg_drop_prob
+        
+        self.tr_ovlp_prob = float(cfg.tr_ovlp_prob)
+        self.tr_all_drop_prob = float(cfg.tr_all_drop_prob)
 
+        # chunk length = cfg.horizon
+        # Segments shorter than horizon are dropped
         train_ds = Dataset(
             zarr_path=str(cfg.zarr_path),
-            K=self.model_cfg.K,
+            horizon=int(cfg.horizon),
             h_o=self.model_cfg.h_o,
-            t_max=self.model_cfg.t_max,
+            stride=cfg.stride,
             seed=cfg.seed,
             val_ratio=cfg.val_ratio,
         )
         val_ds = train_ds.get_validation_dataset()
 
         if self.model is None:
-            self._build_model(t_max=train_ds.t_max)
+            self._build_model(t_max=train_ds.t_max)  # train_ds.t_max == horizon
 
         self.normalizer = train_ds.get_normalizer()
         self.normalizer.to(self.device)
