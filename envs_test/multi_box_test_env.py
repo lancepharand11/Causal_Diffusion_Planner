@@ -11,6 +11,7 @@ import torch
 import yaml
 
 from envs_common.base_env import BaseEnv
+from envs_training.training_offline_methods.env import BoxPushTrainingEnv as BoxPushTrainEnv
 from envs_common.obs_builder import ObsBuilder
 from envs_common.common.controller.position_controller import PositionController
 from envs_common.common.renderer import Renderer
@@ -768,6 +769,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     with open(base_cfg_path, "r") as f:
         cfg = yaml.safe_load(f)
 
+    render_env = None
 
     # load model
     from trajectory_planner.eval_config import SequentialEvalConfig, InterleaveEvalConfig
@@ -782,6 +784,13 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         eval_cfg = SequentialEvalConfig(seed=seed)
         policy = SequentialDiffusionPlanner.from_checkpoint(
             ckpt_path, eval_cfg, trained_DDP=trained_DDP)
+    elif model_type == "Diffusion Policy":
+        from baselines.DiffusionPolicy.policy import DiffusionUnetImagePolicy, EvalConfig
+        eval_cfg = EvalConfig()
+        policy = DiffusionUnetImagePolicy.from_checkpoint(
+            ckpt_path, eval_cfg, trained_DDP=trained_DDP)
+        render_env = BoxPushTrainEnv()
+        render_env.reset(seed=eval_cfg.seed)
     else:
         raise ValueError(f"Unknown model_type: {model_type}")
 
@@ -810,6 +819,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         robot_radius=cfg["robot"]["bumper_width"] / 2,
         # Required for the 3-channel segmented movable map [robot, target_box, goal_slot]
         goal_half_extent=cfg["box"]["length"] / 2.0,
+        to_robot_frame=(model_type != "Diffusion Policy"),
     )
 
     controller = PositionController(
@@ -831,6 +841,62 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
 
     successes = 0
     results = []
+
+    def _get_img(render_env):
+        """Return a fresh robot-centric RGB crop for Diffusion Policy, else None."""
+        if model_type == "Diffusion Policy":
+            return _build_local_rgb(_render_clean_global(render_env), render_env)
+        return None
+
+    def _render_clean_global(render_env):
+        """Render a clean frame with green goal slots but no target highlight, goal labels, or HUD."""
+        render_env.render(highlight_goal=False, show_goals=True, show_goal_labels=False,
+                        show_hud=False, update_display=False)
+        return render_env.get_rgb_array()
+
+    def _build_local_rgb(rgb_global, render_env):
+        """
+        Robot-centric RGB crop with same rotation as occupancy maps (robot facing up).
+        Extracts a rotated crop centered on the robot at the global render resolution.
+        """
+        from scipy.ndimage import map_coordinates
+
+        rx, ry = env._robot.position
+        ra = env._robot.angle
+
+        crop_px = 375  # must match training data resolution (zarr rgb: 375×375)
+        half = crop_px / 2.0
+        ppm = env.render_scale
+
+        # output pixel grids
+        out_r, out_c = np.mgrid[:crop_px, :crop_px].astype(np.float64)
+
+        # output pixel -> local meters (robot centered, facing up)
+        local_right = (out_c - half) / ppm
+        local_fwd = (half - out_r) / ppm
+
+        # local -> world offset (inverse of _world_to_local_px rotation)
+        sin_a = math.sin(ra)
+        cos_a = math.cos(ra)
+        dx = local_right * sin_a + local_fwd * cos_a
+        dy = -local_right * cos_a + local_fwd * sin_a
+
+        # world -> global render pixel (centered renderer)
+        pygame_w = render_env.renderer.pygame_w
+        pygame_h = render_env.renderer.pygame_h
+        g_col = (rx + dx) * ppm + pygame_w / 2.0
+        g_row = pygame_h / 2.0 - (ry + dy) * ppm
+
+        # bilinear sample per channel (cval=245 matches renderer background)
+        coords = [g_row, g_col]
+        rgb_local = np.zeros((crop_px, crop_px, 3), dtype=np.uint8)
+        for ch in range(3):
+            rgb_local[:, :, ch] = map_coordinates(
+                rgb_global[:, :, ch], coords,
+                order=1, mode='constant', cval=245,
+            ).astype(np.uint8)
+
+        return rgb_local
 
     for ep in range(n_episodes):
         env.reset(seed=seed + ep)
@@ -864,7 +930,8 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                 robot_pose = env.get_robot_pose_4d()
                 target_pos = env.get_box_pos_2d(current_box_idx)
                 k_pos, k_mask = env.get_k_nearest_unplaced(current_box_idx, k_nearest)
-                obs_builder.append_to_buffer(robot_pose, target_pos, k_pos)
+                img = _get_img(render_env) if render_env is not None else None
+                obs_builder.append_to_buffer(robot_pose, target_pos, k_pos, img)
 
             plan_step += 1
 
@@ -895,6 +962,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                 env.current_skill = "NavigateTo"
 
             # build obs
+            
             placed_shapes = [env.box_shapes[i] for i in env.placed_boxes]
             unplaced_shapes = [env.box_shapes[i] for i in range(len(env.box_shapes))
                                if i not in env.placed_boxes and i != current_box_idx]
@@ -943,6 +1011,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                 # apply_guidance=(skill_token == 1),
                 apply_guidance=apply_guidance,
                 generator=gen_main,
+                image=obs['image'], # TODO: add image
             )
 
             # unnorm traj -> still in obs-step robot frame so rotate xy back to world
@@ -1035,7 +1104,8 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                 robot_pose = env.get_robot_pose_4d()
                 target_pos = env.get_box_pos_2d(current_box_idx)
                 k_pos, k_mask = env.get_k_nearest_unplaced(current_box_idx, k_nearest)
-                obs_builder.append_to_buffer(robot_pose, target_pos, k_pos)
+                img = _get_img(render_env) if render_env is not None else None
+                obs_builder.append_to_buffer(robot_pose, target_pos, k_pos, img)
 
                 # check placement
                 if env.check_box_at_goal(current_box_idx, current_goal_idx):
@@ -1073,7 +1143,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
 
 def make_eval_parser(description="Multi-box push test"):
     parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--model_type", type=str, choices=["interleave", "sequential"], required=True)
+    parser.add_argument("--model_type", type=str, choices=["interleave", "sequential", "Diffusion Policy"], required=True)
     parser.add_argument("--ckpt_path", type=str, required=True)
     parser.add_argument("--n_episodes", type=int, default=10)
     parser.add_argument("--render", action="store_true", help="Show pygame rendering")
