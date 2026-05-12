@@ -1,0 +1,22 @@
+# Warehouse pallet staging test environment -> fixed goal layout
+# Looks like "Chairs around the dinner table": large central obstacle (the "table")
+# with single goal slots offset a small distance from each wall
+# 6 goals total
+
+goals:
+  # top row
+  - [-0.25,  0.27]
+  - [ 0.25,  0.27]
+  # bottom row
+  - [-0.25, -0.27]
+  - [ 0.25, -0.27]
+  # sides
+  - [-0.47,  0.00]
+  - [ 0.47,  0.00]
+
+static_obstacles:
+  - position: [0.0, 0.0]
+    dims: [0.70, 0.30]
+
+# upper bound on outer plan-step iterations in evaluate() before forcing a timeout
+max_plan_steps: 200
