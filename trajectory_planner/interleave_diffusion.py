@@ -18,7 +18,7 @@ __all__ = [
     "InterleaveDiffusionPlanner",
     "InterleaveEvalConfig",
     "TrainConfig",
-    "DiffusionTrainConfig",
+    "DiffusionTrainConfig"
 ]
 
 
