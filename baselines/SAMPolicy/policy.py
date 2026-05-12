@@ -381,7 +381,12 @@ class BoxPushSAM:
 
             # reset on episode end
             if done:
-                tag = "TRUNC" if truncated else ("DONE" if terminated else "?")
+                if truncated:
+                    tag = "TRUNC-KO" if info.get("knockout_truncate") else "TRUNC"
+                elif terminated:
+                    tag = "DONE"
+                else:
+                    tag = "?"
                 print(
                     f"\n[ep {episode + 1}] {tag}; reward={ep_reward:+.2f} "
                     f"(task={ep_r_task:+.2f} pbrs={ep_r_pbrs:+.2f} wall={ep_r_wall:+.2f})  "

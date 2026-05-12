@@ -176,14 +176,13 @@ class BoxPushTrainingEnv(BaseEnv):
 
     def _prevent_boundary_intersection(self, arbiter, space, data):
         """
-        Reflect velocity and correct penetration at wall boundaries.
-        from area_clearing.py 
+        Reflect velocity and correct penetration at wall boundaries
         """
         normal = arbiter.contact_point_set.normal
         current_velocity = arbiter.shapes[0].body.velocity
         reflection = current_velocity - 2 * current_velocity.dot(normal) * normal
 
-        elasticity = 0.5
+        elasticity = 1.0
         new_velocity = reflection * elasticity
 
         penetration_depth = arbiter.contact_point_set.points[0].distance
@@ -451,7 +450,19 @@ class BoxPushTrainingEnv(BaseEnv):
             wheel_vertices_list=self.robot_cfg.get("wheel_vertices"),
             front_bumper_vertices=self.robot_cfg.get("front_bumper_vertices"),
         )
-        agent_shape.collision_type = COL_ROBOT
+        # ! IMP: tag the octagon body + bumper w/ COL_ROBOT so the wall handler
+        # actually fires on the bumper (otherwise it has collision_type=0 and
+        # the bumper drives through walls / static obstacles).
+        # wheels are flipped to sensors so they don't collide w/ anything -> a
+        # box that squeezed past the bumper corner into the body gap won't get
+        # trapped by the wheels on reverse
+        for s in agent_shape.body.shapes:
+            if s.sensor:
+                continue
+            if getattr(s, "label", None) == "wheel":
+                s.sensor = True
+                continue
+            s.collision_type = COL_ROBOT
         robot_length = float(self.robot.vertices[:, 0].max() - self.robot.vertices[:, 0].min())
         self.register_robot(agent_shape.body, (robot_length, self.robot_width))
 

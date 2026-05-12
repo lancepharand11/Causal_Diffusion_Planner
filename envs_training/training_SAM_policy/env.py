@@ -79,12 +79,17 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
         self.placement_reward = sam_cfg.get("placement_reward", 10.0)
         self.completion_bonus = sam_cfg.get("completion_bonus", 50.0)
         self.placed_disturbed_penalty = sam_cfg.get("placed_disturbed_penalty", 10.0)
+        # truncate episode after this many placed-box knockouts -> caps blowups where a placed box gets knocked out a lot 
+        self.max_knockouts_per_episode = sam_cfg.get("max_knockouts_per_episode", 5)
 
-        # Potential-based reward shaping 
-        # ! IMP: pbrs_gamma should equal the DQN gamma in the SAM training cfg, else PBRS doesn't hold 
+        # Potential-based reward shaping
+        # ! IMP: pbrs_gamma should equal the DQN gamma in the SAM training cfg, else PBRS doesn't hold
         self.pushing_reward_multiplier = sam_cfg.get("pushing_reward_multiplier", 5.0)
         self.pbrs_gamma = sam_cfg.get("pbrs_gamma", 0.99)
         self._prev_potential = 0.0
+        # agent got roughly +20 to +30 per episode -> agent could do nothing for positive reward
+        # Constant shift is added to discourage this hopefully 
+        self._phi_offset = 5.0
 
         # # how many frames the box needs to be in the goal zone before 
         # self._zone_dwell = {}
@@ -227,49 +232,70 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
         """
         Overrides super class behavior instead does:
             - snap the disturbed box back to its placement pose (zero velocity)
-            - flag _hit_placed_in_action for one-shot penalty in step()
+            - flag _hit_placed_in_action for one-shot penalty ONLY IF the box
+              was knocked OUT of its goal zone (matches multi_box_test_env)
             - DO NOT set self.episode_discard, so the episode keeps running
         """
         for idx, (px, py, pa) in self.placed_box_poses.items():
             b = self.box_bodies[idx]
-            position_drifted = math.hypot(b.position.x - px, b.position.y - py) > 0.05
-            in_contact = self._in_contact_w_robot(b)
+            drifted = math.hypot(b.position.x - px, b.position.y - py) > 0.05
+            if not drifted:
+                continue
 
-            if position_drifted or in_contact:
-                # snap box back to its placement pose, kill momentum
-                b.position = Vec2d(px, py)
-                b.angle = pa
-                b.velocity = Vec2d(0, 0)
-                b.angular_velocity = 0.0
+            # determine whether the contact took it OUT of its goal zone
+            goal_idx = self.assignments.get(idx)
+            out_of_zone = False
+            if goal_idx is not None:
+                gx, gy = self.goal_slots[goal_idx]["position"]
+                out_of_zone = (abs(b.position.x - gx) >= self.goal_tolerance
+                               or abs(b.position.y - gy) >= self.goal_tolerance)
+
+            # snap box back to position regardless
+            b.position = Vec2d(px, py)
+            b.angle = pa
+            b.velocity = Vec2d(0, 0)
+            b.angular_velocity = 0.0
+
+            # penalty only when box was actually knocked out of the goal zone
+            if out_of_zone:
                 self._hit_placed_in_action = True
+        
         return False  # never flags discard
     
     def _potential(self):
         """
         potential function for PBRS
-        distance between target box and goal
+        distance between target box and goal, anchored to be non-negative
         """
         if self.current_box_idx is None or self.current_goal_idx is None:
-            return 0.0
+            return self._phi_offset
 
         body = self.box_bodies[self.current_box_idx]
         gx, gy = self.goal_slots[self.current_goal_idx]["position"]
         bx, by = body.position.x, body.position.y
         rx, ry = self._robot.position.x, self._robot.position.y
-        
+
         phi = -math.hypot(bx - gx, by - gy)
+        
+        # teach robot to stay away from placed boxes
+        avoid_thres = 0.20  # m -> robot_bumper_half + box_half + some margin
+        avoid_weight = 2.0  # ! may tune this 
+        for placed_idx in self.placed_boxes:
+            pb = self.box_bodies[placed_idx]
+            d = math.hypot(rx - pb.position.x, ry - pb.position.y)
+            phi -= avoid_weight * max(0.0, avoid_thres - d)
 
         # when box is in goal AND robot in contact -> penalize to teach disengage
         in_zone = abs(bx - gx) < self.goal_tolerance and abs(by - gy) < self.goal_tolerance
         robot_dist = math.hypot(rx - bx, ry - by)
-        if in_zone: 
+        if in_zone:
             if robot_dist < self.disengage_radius:
                 phi -= 0.2
         else:
             # box not in zone, robot may need to get closer to the box
             phi -= 0.5 * robot_dist
-
-        return phi
+        
+        return phi + self._phi_offset
     
     def _set_goal_tol(self, tol: float):
         """
@@ -664,6 +690,7 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
         self._prev_potential = self._potential()
         self._robot_hit_wall = False
         self._hit_placed_in_action = False
+        self._episode_knockout_count = 0
 
         obs = self._build_obs()
         info = {
@@ -709,6 +736,8 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
         placed_delta = len(self.placed_boxes) - prev_placed  # boxes newly placed in this action
         hit_placed = self._hit_placed_in_action
         self._hit_placed_in_action = False  # reset for next action
+        if hit_placed:
+            self._episode_knockout_count += 1
         reward_task = self.placement_reward * placed_delta
         if self.episode_done:
             reward_task += self.completion_bonus
@@ -731,7 +760,10 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
         reward = reward_task + shaping_pbrs - wall_penalty
 
         terminated = self.episode_done
-        truncated = (not terminated) and (self._sam_step_count >= self.episode_t_max)
+        knockout_truncate = self._episode_knockout_count >= self.max_knockouts_per_episode
+        truncated = (not terminated) and (
+            self._sam_step_count >= self.episode_t_max or knockout_truncate
+        )
 
         obs = self._build_obs()
         info = {
@@ -745,6 +777,8 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
             "distance_traveled": distance_traveled,
             "placement_delta": placed_delta,
             "hit_placed_box": hit_placed,
+            "episode_knockout_count": self._episode_knockout_count,
+            "knockout_truncate": knockout_truncate,
             "episode_discard": self.episode_discard,
             "all_placed": self.episode_done,
             # reward decomp for logging

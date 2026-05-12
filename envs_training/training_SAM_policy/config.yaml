@@ -41,7 +41,7 @@ box:
 goal:
   tolerance: 0.12  # ! starting tolerance at the beginning of training, decays per curriculum below
   tolerance_final: 0.01  # ! tightest tolerance reached at end of curriculum (matches eval tightest)
-  curriculum_episodes: 100  # episodes over which tolerance linearly decays from start to final
+  curriculum_episodes: 70  # episodes over which tolerance linearly decays from start to final
   min_count: 6
   max_count: 10
 
@@ -88,7 +88,7 @@ teleop:
 sam:
   # action execution (P-controller toward decoded waypoint)
   t_max_per_action: 50  # max render frames per dense action
-  episode_t_max: 1000  # max dense actions per episode before truncation
+  episode_t_max: 2000  # max dense actions per episode before truncation
   waypoint_reached_tol: 0.05  # m
   heading_align_tol_deg: 20.0  # robot drives forward only when heading is within this band
   angular_p_gain: 2.0
@@ -99,13 +99,15 @@ sam:
   ministep_size: 0.1  # m per ministep
 
   # sparse task rewards
-  placement_reward: 10.0  # benchnpin BOX_CLEARED_REWARD
-  completion_bonus: 50.0  # benchnpin TERMINAL_REWARD
-  placed_disturbed_penalty: 10.0  # benchnpin BOX_PUTBACK_PENALTY analogue
+  placement_reward: 30.0  # box placement reward 
+  completion_bonus: 150.0
+  placed_disturbed_penalty: 10.0  # penalty for hitting a placed box out of its goal zone
+  # truncate episode after this many knockouts
+  max_knockouts_per_episode: 5
 
   # PBRS shaping params
-  pushing_reward_multiplier: 5.0
-  pbrs_gamma: 1.0  # ! if it doesn't equal train.gamma below then PBRS is biased
+  pushing_reward_multiplier: 1.0
+  pbrs_gamma: 0.99  # ! must equal train.gamma below
 
   # penalty for hitting wall 
   boundary_penalty: 0.25
@@ -115,16 +117,16 @@ sam:
 train:
   batch_size: 32
   checkpoint_freq: 5000
-  exploration_timesteps: 6000
-  final_exploration: 0.01
+  exploration_timesteps: 75000
+  final_exploration: 0.05
   gamma: 0.99  # ! should equal sam.pbrs_gamma above
   grad_norm_clipping: 10
   job_id_to_resume: null
   learning_rate: 0.001
   learning_starts: 1000
-  replay_buffer_size: 10000
+  replay_buffer_size: 125000
   resume_training: false
-  target_update_freq: 1000
-  total_timesteps: 130000
+  target_update_freq: 5000
+  total_timesteps: 250000
   use_double_dqn: true
   weight_decay: 0.0001
