@@ -22,6 +22,7 @@ if __name__ == "__main__":
      python envs_test/U_shape_env.py --model_type interleave \
                         --ckpt_path multi_box_planner_ckpts/20260505-2327_4_ddim/epoch_0100.pt \
                         --apply_guidance \
+                        --guidance_method dps \
                         --debug_plot_no_guidance \
                         --goal_tolerance 0.02 \
                         --trained_ddp \

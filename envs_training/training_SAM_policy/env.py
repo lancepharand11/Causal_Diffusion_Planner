@@ -15,6 +15,7 @@ import spfa
 import skills.types
 
 from envs_training.training_offline_methods.env import BoxPushTrainingEnv, COL_BOX, COL_WALL
+from envs_common.common.controller.SAM_position_controller import SAMPositionController
 
 R = lambda theta: np.array(
     [[np.cos(theta), -np.sin(theta)],
@@ -57,7 +58,10 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
     def __init__(self, cfg_path=None):
         if cfg_path is None:
             cfg_path = os.path.join(os.path.dirname(__file__), "config.yaml")
-        super().__init__(cfg_path)
+        # ! TSP for assignment: gives a stable, optimal box ordering shared by
+        # the guide-policy (JSRL roll-in) and the DQN. Same distribution of
+        # (current_target, scene) pairs across both regimes.
+        super().__init__(cfg_path, assignment_strategy="tsp")
 
         # local occ map (robot-centric)
         occ_cfg = self.cfg["occ"]
@@ -74,6 +78,14 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
         self.heading_align_tol_deg = sam_cfg.get("heading_align_tol_deg", 10.0)  # deg
         self.angular_p_gain = sam_cfg.get("angular_p_gain", 4.0)
         self.linear_p_gain = sam_cfg.get("linear_p_gain", 2.0)
+        # benchnpin-style multi-waypoint follower thresholds (advance to next
+        # waypoint when robot is within both)
+        self.waypoint_moving_threshold = sam_cfg.get(
+            "waypoint_moving_threshold", self.waypoint_reached_tol
+        )
+        self.waypoint_turning_threshold = math.radians(
+            sam_cfg.get("waypoint_turning_threshold_deg", self.heading_align_tol_deg)
+        )
 
         # sparse task reward
         self.placement_reward = sam_cfg.get("placement_reward", 10.0)
@@ -132,6 +144,12 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
         self._cached_closest_free_idx = None
         self._cached_spfa_goal = None
         self._cached_spfa_goal_key = None  # (goal_idx, placed_signature)
+
+        # SAMPositionController is built lazily inside _rebuild_cspace so it
+        # always sees the current dilated c-space + closest-free index. Used
+        # by step() to decode pixel actions into SPFA-routed multi-waypoint
+        # paths (benchnpin-style; same as area_clearing's SAM env).
+        self._pos_controller = None
 
         self._sam_step_count = 0  # number of dense actions taken this episode
 
@@ -228,6 +246,11 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
             occupied.append((bx, by))
             placed += 1
 
+        if placed < n:
+            # surface the failure so the downstream TSP-fallback warning has context
+            print(f"  [WARN] _spawn_boxes only placed {placed}/{n} boxes after "
+                  f"{attempts} attempts. Likely too-tight layout (large tol / many goals).")
+
     def _check_placed_box_integrity(self):
         """
         Overrides super class behavior instead does:
@@ -236,9 +259,15 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
               was knocked OUT of its goal zone (matches multi_box_test_env)
             - DO NOT set self.episode_discard, so the episode keeps running
         """
+        # drift threshold scales with tolerance: at tight tol the box must be
+        # snapped back BEFORE it leaves the (small) goal zone, else every brush
+        # registers as a knockout. 0.5*tol keeps snap-back inside the zone with
+        # margin. Lower-clamped so noise jitter doesn't fire the check
+        # constantly when tolerance is very small.
+        drift_thresh = max(0.005, 0.5 * self.goal_tolerance)
         for idx, (px, py, pa) in self.placed_box_poses.items():
             b = self.box_bodies[idx]
-            drifted = math.hypot(b.position.x - px, b.position.y - py) > 0.05
+            drifted = math.hypot(b.position.x - px, b.position.y - py) > drift_thresh
             if not drifted:
                 continue
 
@@ -259,7 +288,7 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
             # penalty only when box was actually knocked out of the goal zone
             if out_of_zone:
                 self._hit_placed_in_action = True
-        
+
         return False  # never flags discard
     
     def _potential(self):
@@ -454,6 +483,33 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
             self._cached_spfa_goal = None  # invalidate dependent SPFA-to-goal cache
             self._cached_spfa_goal_key = None
 
+            # refresh / build SAMPositionController so SPFA path planning sees
+            # the up-to-date occupancy. configuration_space_thin reuses the
+            # dilated mask so straight-line shortcuts stay conservative.
+            cspace_int = self._cached_cspace.astype(np.int32)
+            if self._pos_controller is None:
+                robot_radius = self.cfg["robot"]["bumper_width"] / 2
+                self._pos_controller = SAMPositionController(
+                    cfg=self.cfg,
+                    robot_radius=robot_radius,
+                    map_width=self.env_width,
+                    map_height=self.env_height,
+                    configuration_space=cspace_int,
+                    configuration_space_thin=cspace_int,
+                    closest_cspace_indices=self._cached_closest_free_idx,
+                    local_map_pixel_width=self.local_map_pixel_width,
+                    local_map_width=self.local_map_width,
+                    local_map_pixels_per_meter=self.local_map_pixels_per_meter,
+                    turn_step_size=0.0,
+                    move_step_size=0.0,
+                    waypoint_moving_threshold=self.waypoint_moving_threshold,
+                    waypoint_turning_threshold=self.waypoint_turning_threshold,
+                )
+            else:
+                self._pos_controller.configuration_space = cspace_int
+                self._pos_controller.configuration_space_thin = cspace_int
+                self._pos_controller.closest_cspace_indices = self._cached_closest_free_idx
+
     def _snap_to_free(self, i, j):
         """
         If (i,j) is in obstacle, return nearest free pixel; else return as-is.
@@ -586,6 +642,31 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
         dy_w = s * y_local - c * x_local
         return (rx + dx_w, ry + dy_w)
 
+    def _world_to_action_idx(self, target_x, target_y):
+        """
+        World (x, y) -> nearest pixel idx in [1, N*N - 1]. Inverse of _action_idx_to_world.
+        Targets outside the local map window are clipped to the window edge. Returns
+        >= 1 so a moving target never collapses to the 'stay' action (idx 0).
+        """
+        rx, ry = self._robot.position
+        ra = self._robot.angle
+        N = self.local_map_pixel_width
+        L = self.local_map_width
+        ppm = self.local_map_pixels_per_meter
+
+        # invert the local -> world rotation in _action_idx_to_world
+        dx_w = target_x - rx
+        dy_w = target_y - ry
+        s, c = math.sin(ra), math.cos(ra)
+        x_local = s * dx_w - c * dy_w
+        y_local = c * dx_w + s * dy_w
+
+        j = int(round((x_local + L / 2.0) * ppm))
+        i = int(round((L / 2.0 - y_local) * ppm))
+        j = max(0, min(N - 1, j))
+        i = max(0, min(N - 1, i))
+        return max(1, i * N + j)
+
     @staticmethod
     def _wrap_angle(a):
         return (a + math.pi) % (2 * math.pi) - math.pi
@@ -623,59 +704,163 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
                 # ! reset prev potential so no negative shaping at beginning of next subtask 
                 self._prev_potential = self._potential()
             
-    def _drive_to_waypoint(self, target_xy):
-        """
-        P-controller toward target_xy until reached, t_max_per_action frames elapse, or episode terminates
+    # OLD: direct turn-then-drive to a single XY target decoded from the pixel
+    # action. Replaced by SAMPositionController + _execute_robot_path follower
+    # (benchnpin-style; see area_clearing's SAM env). The old impl assumed the
+    # policy learned "pixel = direct XY target", which is incompatible with the
+    # SPFA-routed multi-waypoint paths benchnpin trains against.
+    #
+    # def _drive_to_waypoint(self, target_xy):
+    #     """
+    #     P-controller toward target_xy until reached, t_max_per_action frames elapse, or episode terminates
+    #
+    #     NOTE: turn then drive controller
+    #     Returns: (ministeps, distance_traveled_m, terminated_during_action) -> (int, float, bool)
+    #     # ministeps reported here is in render-frames; step() converts to distance-based units.
+    #     """
+    #     ministeps = 0
+    #     terminated = False
+    #
+    #     align_tol = math.radians(self.heading_align_tol_deg)
+    #     start_pos = (self._robot.position.x, self._robot.position.y)
+    #     path_len = 0.0
+    #     prev_pos = start_pos
+    #
+    #     for _ in range(self.t_max_per_action):
+    #         rx, ry = self._robot.position
+    #         ra = self._robot.angle
+    #         dx = target_xy[0] - rx
+    #         dy = target_xy[1] - ry
+    #         dist = math.hypot(dx, dy)
+    #         if dist < self.waypoint_reached_tol:
+    #             break
+    #
+    #         target_heading = math.atan2(dy, dx)
+    #         heading_err = self._wrap_angle(target_heading - ra)
+    #
+    #         if abs(heading_err) < align_tol:
+    #             self._linear_cmd = min(self.teleop_linear_speed, self.linear_p_gain * dist)
+    #         else:
+    #             self._linear_cmd = 0.0
+    #
+    #         self._angular_cmd = max(
+    #             -self.teleop_angular_speed,
+    #             min(self.teleop_angular_speed, self.angular_p_gain * heading_err),
+    #         )
+    #
+    #         self._advance_one_frame()
+    #         ministeps += 1
+    #
+    #         cur = (self._robot.position.x, self._robot.position.y)
+    #         path_len += math.hypot(cur[0] - prev_pos[0], cur[1] - prev_pos[1])
+    #         prev_pos = cur
+    #
+    #         if self.episode_done or self.episode_discard:
+    #             terminated = True
+    #             break
+    #
+    #     self._linear_cmd = 0.0
+    #     self._angular_cmd = 0.0
+    #     return ministeps, path_len, terminated
 
-        NOTE: turn then drive controller
-        Returns: (ministeps, distance_traveled_m, terminated_during_action) -> (int, float, bool)
-        # ministeps reported here is in render-frames; step() converts to distance-based units.
+    def _execute_robot_path(self, path, move_sign):
         """
-        ministeps = 0
+        Turn-then-drive follower through an SPFA-routed multi-waypoint path
+        (path output from SAMPositionController.get_waypoints_to_spatial_action).
+
+        For each waypoint past path[0]:
+          - turn in place until |heading_err| < waypoint_turning_threshold
+          - drive forward (or reverse on last leg if move_sign < 0) until
+            distance < waypoint_moving_threshold
+          - advance to next waypoint
+
+        Always ticks at least one frame so physics + rendering progress even if
+        the decoded path is degenerate (source ~= target). Total frame budget
+        across all waypoints = t_max_per_action * max(1, len(path) - 1) -- a
+        safety net only; benchnpin has no per-action cap.
+
+        Returns: (frames_used, distance_traveled, terminated).
+        """
         terminated = False
-
-        align_tol = math.radians(self.heading_align_tol_deg)
-        start_pos = (self._robot.position.x, self._robot.position.y)
         path_len = 0.0
-        prev_pos = start_pos
+        prev_pos = (self._robot.position.x, self._robot.position.y)
+        frames_used = 0
 
-        for _ in range(self.t_max_per_action):
-            rx, ry = self._robot.position
-            ra = self._robot.angle
-            dx = target_xy[0] - rx
-            dy = target_xy[1] - ry
-            dist = math.hypot(dx, dy)
-            if dist < self.waypoint_reached_tol:
-                break
-
-            target_heading = math.atan2(dy, dx)
-            heading_err = self._wrap_angle(target_heading - ra)
-
-            if abs(heading_err) < align_tol:
-                self._linear_cmd = min(self.teleop_linear_speed, self.linear_p_gain * dist)
-            else:
-                self._linear_cmd = 0.0
-
-            self._angular_cmd = max(
-                -self.teleop_angular_speed,
-                min(self.teleop_angular_speed, self.angular_p_gain * heading_err),
-            )
-
+        # always tick once for degenerate paths -> keeps physics + render alive
+        if len(path) < 2:
+            self._linear_cmd = 0.0
+            self._angular_cmd = 0.0
             self._advance_one_frame()
-            ministeps += 1
+            frames_used = 1
+            return frames_used, 0.0, (self.episode_done or self.episode_discard)
 
-            cur = (self._robot.position.x, self._robot.position.y)
-            path_len += math.hypot(cur[0] - prev_pos[0], cur[1] - prev_pos[1])
-            prev_pos = cur
+        max_frames = self.t_max_per_action * (len(path) - 1)
 
-            if self.episode_done or self.episode_discard:
-                terminated = True
+        for wp_idx in range(1, len(path)):
+            wp_x, wp_y, _ = path[wp_idx]
+            is_last = (wp_idx == len(path) - 1)
+            leg_sign = move_sign if is_last else 1.0
+
+            while frames_used < max_frames:
+                rx, ry = self._robot.position
+                ra = self._robot.angle
+                dx = wp_x - rx
+                dy = wp_y - ry
+                dist = math.hypot(dx, dy)
+
+                # for reverse legs, aim the *back* of the robot at the waypoint
+                if leg_sign < 0:
+                    target_heading = math.atan2(-dy, -dx)
+                else:
+                    target_heading = math.atan2(dy, dx)
+                heading_err = self._wrap_angle(target_heading - ra)
+
+                # waypoint reached -> advance
+                if dist < self.waypoint_moving_threshold:
+                    break
+
+                # turn-then-drive
+                if abs(heading_err) > self.waypoint_turning_threshold:
+                    self._linear_cmd = 0.0
+                else:
+                    speed = min(self.teleop_linear_speed, self.linear_p_gain * dist)
+                    self._linear_cmd = leg_sign * speed
+
+                self._angular_cmd = max(
+                    -self.teleop_angular_speed,
+                    min(self.teleop_angular_speed, self.angular_p_gain * heading_err),
+                )
+
+                self._advance_one_frame()
+                frames_used += 1
+
+                cur = (self._robot.position.x, self._robot.position.y)
+                path_len += math.hypot(cur[0] - prev_pos[0], cur[1] - prev_pos[1])
+                prev_pos = cur
+
+                if self.episode_done or self.episode_discard:
+                    terminated = True
+                    break
+
+            if terminated or frames_used >= max_frames:
                 break
 
-        # ! IMP: zero commands at end of action so the robot doesn't drift between actions
+        # ! defensive: when the policy picks the robot's own cell, every
+        # waypoint can already be within waypoint_moving_threshold and the
+        # inner while exits immediately for every wp -> zero physics ticks.
+        # Force one frame so reward / done flags are still computed against a
+        # real env step (otherwise the env clock just stalls).
+        if frames_used == 0:
+            self._linear_cmd = 0.0
+            self._angular_cmd = 0.0
+            self._advance_one_frame()
+            frames_used = 1
+            terminated = self.episode_done or self.episode_discard
+
+        # ! IMP: zero commands at end so robot doesn't drift between actions
         self._linear_cmd = 0.0
         self._angular_cmd = 0.0
-        return ministeps, path_len, terminated
+        return frames_used, path_len, terminated
 
     def reset(self, seed=None, options=None):
         super().reset(seed=seed, options=options)
@@ -723,8 +908,20 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
             self._advance_one_frame()
             distance_traveled = 0.0
         else:
-            target_xy = self._action_idx_to_world(action_idx)
-            _, distance_traveled, _ = self._drive_to_waypoint(target_xy)
+            # OLD: direct turn-then-drive to a single XY target.
+            # target_xy = self._action_idx_to_world(action_idx)
+            # _, distance_traveled, _ = self._drive_to_waypoint(target_xy)
+
+            # benchnpin-style: pixel idx -> SPFA-routed multi-waypoint path
+            # via SAMPositionController, then follow each waypoint.
+            self._rebuild_cspace()
+            path, move_sign = self._pos_controller.get_waypoints_to_spatial_action(
+                robot_initial_position=[float(self._robot.position.x),
+                                        float(self._robot.position.y)],
+                robot_initial_heading=float(self._robot.angle),
+                spatial_action=action_idx,
+            )
+            _, distance_traveled, _ = self._execute_robot_path(path, move_sign)
 
         # ! ministeps reported in distance units (matches benchnpin SAM convention)
         # 1 here means a no-op still counts as a ministep for the n-step discount

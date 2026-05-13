@@ -1,19 +1,21 @@
 # U-shape test environment -> fixed goal layout
-# Left arm 3×1, bottom row 2, right arm 3×1, open top
+# Left arm 3x1, bottom row 2, right arm 3x1, open top
 # 8 goals total
 
 goals:
-  # left arm (bottom to top)
-  - [-0.18, -0.12]
-  - [-0.18,  0.00]
-  - [-0.18,  0.12]
-  # bottom row (between arms, left to right)
-  - [-0.06, -0.12]
-  - [ 0.06, -0.12]
-  # right arm (bottom to top)
-  - [ 0.18, -0.12]
-  - [ 0.18,  0.00]
-  - [ 0.18,  0.12]
+  - anchor: [0.0, 0.0]
+    slots:
+      # left arm (bottom to top)
+      - [-1.5, -1]
+      - [-1.5, 0]
+      - [-1.5, 1]
+      # bottom row (between arms, left to right)
+      - [-0.5, -1]
+      - [ 0.5, -1]
+      # right arm (bottom to top)
+      - [1.5, -1]
+      - [1.5, 0]
+      - [1.5, 1]
 
 # upper bound on outer plan-step iterations in evaluate() before forcing a timeout
 max_plan_steps: 200

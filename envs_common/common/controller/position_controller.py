@@ -6,26 +6,25 @@ def restrict_heading_range(heading):
 
 class PositionController:
     """
-    Simple position controller for the diffusion planners 
+    Simple position controller for the diffusion planners
 
-    ! Uses unnormalized robot trajectory 
+    ! Uses unnormalized robot trajectory
 
     args:
-        - map_width in m
-        - map_height in m 
-        - heading_thresh in rad before 0 control input applied 
-        - arrival_thresh in m before 0 control input applied
+        - map_width: arena width in m
+        - map_height: arena height in m
+        - heading_thresh: rad below which heading is treated as aligned
+        - arrival_thresh: m below which target is treated as reached
 
     Output format: (N, 3) where 3 is (x, y, heading)
     """
     def __init__(self, map_width, map_height, obs_dt=0.5, max_lin_velo=0.13, max_ang_velo=2.7,
                  max_lin_accel=0.18, max_ang_accel=5.0,
                  Kp_pos=1.0, Kp_heading=2.0, arrival_thresh=0.01, heading_thresh=0.05):
-        # self.robot_radius = robot_radius
         self.map_width = map_width
         self.map_height = map_height
         self.obs_dt = float(obs_dt)
-        # NOTE: Kp_pos is a small term in the new controller below
+        # NOTE: Kp_pos is a small term in the Kanayama controller below, only used by compute_control_p_simple
         self.Kp_pos = Kp_pos
         self.Kp_heading = Kp_heading
         self.arrival_thresh = arrival_thresh
@@ -37,9 +36,13 @@ class PositionController:
         # overshoot via momentum. caller passes dt to compute_control.
         self.max_lin_accel = float(max_lin_accel)
         self.max_ang_accel = float(max_ang_accel)
-        # slew state, see reset()
+        # slew state -> see reset()
         self._prev_v = 0.0
         self._prev_w = 0.0
+        # ! IMP: monotonic path-progress index for pure pursuit -> bounds the
+        # closest-point search to a forward window so the controller can't
+        # cut loops on self-intersecting paths. reset on each new plan.
+        self._path_progress_idx = 0
 
         # ! tuned, don't touch
         self.Ky = 8
@@ -47,19 +50,23 @@ class PositionController:
         self.Ktheta = 3
 
     def reset(self):
-        """Zero slew state. Call when starting a new plan / re-planning."""
+        """Zero slew state. Call when starting a new plan / re-planning"""
         self._prev_v = 0.0
         self._prev_w = 0.0
+        self._path_progress_idx = 0
 
     def convert_waypoints(self, robot_current_pose, robot_future_traj):
         """
+        Build a (N, 3) waypoint path from the planner's predicted poses + the
+        robot's current pose, and tag each segment forward / reverse.
+
         args:
-            - robot_current_pose: (4, ) unnormalized [x, y, sin(theta), cos(theta)]
+            - robot_current_pose: (4,) unnormalized [x, y, sin(theta), cos(theta)]
             - robot_future_traj: (Tp, 4) unnormalized [x, y, sin(theta), cos(theta)]
-        
+
         returns:
             - path: (N, 3) [x, y, heading]
-            - move_signs: (N-1, ) +1 forward and -1 for reverse
+            - move_signs: (N-1,) +1 forward, -1 reverse
         """
         cur_xy = robot_current_pose[:2]
         cur_heading = np.arctan2(robot_current_pose[2], robot_current_pose[3])
@@ -70,7 +77,7 @@ class PositionController:
             x, y = robot_future_traj[t, 0], robot_future_traj[t, 1]
             heading = np.arctan2(robot_future_traj[t, 2], robot_future_traj[t, 3])
 
-            # clamp to bounds 
+            # clamp to arena bounds
             x = np.clip(x, -self.map_width / 2, self.map_width / 2)  # width is x
             y = np.clip(y, -self.map_height / 2, self.map_height / 2)
 
@@ -88,8 +95,8 @@ class PositionController:
             heading_vec = np.array([np.cos(heading_i), np.sin(heading_i)], dtype=np.float32)
             forward_dot = np.dot(disp_vec, heading_vec)
             if forward_dot < 0:
-                move_signs[i] = -1  # reversing at this step 
-        
+                move_signs[i] = -1  # reversing at this step
+
         return path, move_signs
 
     def compute_control(self, robot_pose, path, t_elapsed, move_signs, dt=1.0/30.0):
@@ -102,7 +109,7 @@ class PositionController:
             - t_elapsed: seconds since path started
             - move_signs: (N-1,) +1 forward, -1 reverse
             - dt: control tick duration in seconds. used for slew-rate limiting.
-                  default = 1/30 to match render_fps=30 in single_box_test.py
+                  default = 1/30 to match render_fps=30
 
         returns: (v, w, dist_to_end)
         """
@@ -138,30 +145,30 @@ class PositionController:
         dtheta = restrict_heading_range(p1[2] - p0[2])
         theta_ref = restrict_heading_range(p0[2] + alpha * dtheta)
 
-        # ref velos (which are constant within segment k). seg_dur is the
-        # per-segment stretched duration -> |v_ref| <= max_lin_velo by construction
+        # ref velos (constant within segment k). seg_dur is the per-segment stretched
+        # duration -> |v_ref| <= max_lin_velo by construction
         sign = float(move_signs[k])
         seg_len = float(seg_lens[k])
         # OLD: seg_len = float(np.linalg.norm(p1[:2] - p0[:2]))
         v_ref = sign * seg_len / seg_dur
         w_ref = dtheta / seg_dur
 
-        # put pose error in robot frame -> helps address drift 
+        # put pose error in robot frame -> helps address drift
         dx = x_ref - x
         dy = y_ref - y
         e_x = np.cos(theta) * dx + np.sin(theta) * dy
         e_y = -np.sin(theta) * dx + np.cos(theta) * dy
-        e_theta = restrict_heading_range(theta_ref - theta)  # how much to rotate to address error 
+        e_theta = restrict_heading_range(theta_ref - theta)  # how much to rotate to address error
 
-        # the floor keeps Ky / Ktheta feedback from going dead on tiny segments
+        # floor keeps Ky / Ktheta feedback from going dead on tiny segments
         v_floor = 0.05
         v_gain = max(v_ref, v_floor) if v_ref >= 0 else min(v_ref, -v_floor)
 
-        # control law
+        # Kanayama control law
         v = v_ref * np.cos(e_theta) + self.Kx * e_x
         w = w_ref + v_gain * (self.Ky * e_y + self.Ktheta * np.sin(e_theta))
-        
-        # magnitude clip with kinematic brake so v can decelerate to 0 by path end under the accel limit
+
+        # magnitude clip w/ kinematic brake so v can decelerate to 0 by path end under the accel limit
         v_brake = float(np.sqrt(2.0 * self.max_lin_accel * max(dist_to_end, 0.0)))
         v_cap = min(self.max_lin_velo, v_brake)
         # OLD: v = float(np.clip(v, -self.max_lin_velo, self.max_lin_velo))
@@ -170,7 +177,7 @@ class PositionController:
         # magnitude clip
         w = float(np.clip(w, -self.max_ang_velo, self.max_ang_velo))
 
-        # ! IMP: slew-rate clip. bounds |dv|, |dw| per tick so segment-to-segment
+        # ! IMP: slew-rate clip -> bounds |dv|, |dw| per tick so segment-to-segment transitions stay smooth
         dv_max = self.max_lin_accel * dt
         dw_max = self.max_ang_accel * dt
         v = float(np.clip(v, self._prev_v - dv_max, self._prev_v + dv_max))
@@ -182,14 +189,13 @@ class PositionController:
 
     def compute_control_p_simple(self, robot_pose, target_waypoint, move_sign=1):
         """
-        Simple proportional controller with dynamic forward/reverse picking.
-        
-        args:
-            - robot_pose: (4, ) [x, y, sin(theta), cos(theta)]
-            - target_waypoint: (3, ) [x, y, heading]
+        Simple proportional controller w/ dynamic forward / reverse picking
 
-        returns:
-            - fwd_velo, ang_velo, dist_to_target
+        args:
+            - robot_pose: (4,) [x, y, sin(theta), cos(theta)]
+            - target_waypoint: (3,) [x, y, heading]
+
+        returns: (fwd_velo, ang_velo, dist_to_target)
         """
         robot_xy = robot_pose[:2]
         robot_heading = np.arctan2(robot_pose[2], robot_pose[3])
@@ -201,8 +207,8 @@ class PositionController:
         if dist < self.arrival_thresh:
             return 0.0, 0.0, dist
 
-        # dynamic forward/reverse picker
-        # rotation from the current heading -> body should never rotates more than 90
+        # dynamic forward / reverse picker
+        # rotation from the current heading -> body should never rotate more than 90
         angle_to_target = np.arctan2(diff[1], diff[0])
         err_forward = restrict_heading_range(angle_to_target - robot_heading)
         err_reverse = restrict_heading_range(angle_to_target + np.pi - robot_heading)
@@ -224,3 +230,133 @@ class PositionController:
             -self.max_ang_velo, self.max_ang_velo,
         ))
         return fwd_velo, ang_velo, dist
+
+    def compute_control_pure_pursuit(self, robot_pose, path_xy, lookahead_dist,
+                                      v_target=None, dt=1.0/30.0):
+        """
+        Pure-pursuit XY-only path tracker
+            - heading predictions AREN'T used
+            - controller steers toward a lookahead point on the path, holding
+              an approximately constant forward speed, so it stays smooth on curvy
+              trajectories where a go-to-waypoint P controller would brake at each
+              bend via the cosine alignment gate
+
+        Forward-only: front bumper always leads. When the lookahead is more
+        than ~60 degrees off forward, rotate in place toward it (v=0) -> else
+        standard pure pursuit w/ forward v.
+
+        ! IMP: loop-safe. a monotonic _path_progress_idx bounds the closest-point
+        search to a small forward window, so a self-intersecting path won't
+        cut loops via Euclidean-closest jumps.
+
+        Terminal handling: when no segment intersects the L_d circle ahead,
+        aim at the path endpoint. the kinematic brake on v decays speed
+        toward zero so robot stops cleanly at the last point.
+
+        args:
+            - robot_pose: (4,) [x, y, sin(theta), cos(theta)]
+            - path_xy: (N, 2) waypoints in world frame
+            - lookahead_dist: L_d in meters
+            - v_target: target forward speed (m/s). default = self.max_lin_velo
+            - dt: control tick for slew-rate clip
+
+        returns: (v, w, dist_to_end)
+        """
+        if v_target is None:
+            v_target = self.max_lin_velo
+
+        x, y = float(robot_pose[0]), float(robot_pose[1])
+        theta = float(np.arctan2(robot_pose[2], robot_pose[3]))
+        robot_xy = np.array([x, y], dtype=np.float32)
+
+        path_xy = np.asarray(path_xy, dtype=np.float32)
+        dist_to_end = float(np.linalg.norm(path_xy[-1] - robot_xy))
+
+        if dist_to_end < self.arrival_thresh:
+            self._prev_v = 0.0
+            self._prev_w = 0.0
+            return 0.0, 0.0, dist_to_end
+
+        # OLD: closest_idx = int(np.argmin(np.linalg.norm(path_xy - robot_xy, axis=1)))
+        # global argmin cut loops on self-intersecting paths -> when the robot
+        # was on the inbound side of a loop, the outbound side was closer in
+        # Euclidean terms, so the lookahead jumped over the loop. bounded
+        # forward search constrained by a monotonic progress index keeps
+        # closest_idx advancing along path order, not Euclidean proximity.
+        search_start = int(self._path_progress_idx)
+        # forward window -> a handful of waypoints (~0.4m at obs_dt=0.5,
+        # max_lin_velo=0.13 -> ~6 waypoints of nominal spacing). tighter
+        # = more loop-protection but less drift-recovery, wider = inverse.
+        search_end = min(len(path_xy), search_start + 6)
+        local_diffs = path_xy[search_start:search_end] - robot_xy[None, :]
+        local_dists = np.linalg.norm(local_diffs, axis=1)
+        closest_idx = search_start + int(np.argmin(local_dists))
+        self._path_progress_idx = closest_idx
+
+        # walk forward from the closest segment -> first segment that the
+        # L_d circle intersects gives the lookahead point. take the farther
+        # root so we keep moving forward along the path.
+        L_d = float(lookahead_dist)
+        target = None
+        for i in range(closest_idx, len(path_xy) - 1):
+            p0 = path_xy[i]
+            p1 = path_xy[i + 1]
+            d = p1 - p0
+            f = p0 - robot_xy
+            a = float(np.dot(d, d))
+            if a < 1e-12:
+                continue
+            b = 2.0 * float(np.dot(f, d))
+            c = float(np.dot(f, f)) - L_d * L_d
+            disc = b * b - 4.0 * a * c
+            if disc < 0:
+                continue
+            sqrt_disc = float(np.sqrt(disc))
+            alpha = (-b + sqrt_disc) / (2.0 * a)
+            if 0.0 <= alpha <= 1.0:
+                target = p0 + alpha * d
+                break
+            alpha = (-b - sqrt_disc) / (2.0 * a)
+            if 0.0 <= alpha <= 1.0:
+                target = p0 + alpha * d
+                break
+
+        # no intersection -> tail of path is inside the L_d circle; aim at endpoint
+        if target is None:
+            target = path_xy[-1]
+
+        # target in robot body frame
+        dx = float(target[0] - x)
+        dy = float(target[1] - y)
+        lx = np.cos(theta) * dx + np.sin(theta) * dy
+        ly = -np.sin(theta) * dx + np.cos(theta) * dy
+        L_eff_sq = lx * lx + ly * ly
+        if L_eff_sq < 1e-9:
+            return 0.0, 0.0, dist_to_end
+
+        # kinematic brake -> decay v to 0 at the path endpoint under accel limit
+        v_brake = float(np.sqrt(2.0 * self.max_lin_accel * max(dist_to_end, 0.0)))
+        v_mag = min(abs(v_target), self.max_lin_velo, v_brake)
+
+        # forward-only -> front bumper always leads.
+        # when the lookahead is more than 60 degrees off the forward axis,
+        # rotate in place toward it (no forward speed). otherwise standard pure pursuit w/ forward v.
+        err = float(np.arctan2(ly, lx))
+        if abs(err) > np.pi / 3:
+            v = 0.0
+            w = float(np.clip(self.Kp_heading * err,
+                              -self.max_ang_velo, self.max_ang_velo))
+        else:
+            kappa = 2.0 * ly / L_eff_sq
+            v = v_mag
+            w = float(np.clip(v_mag * kappa,
+                              -self.max_ang_velo * 0.7, self.max_ang_velo * 0.7))
+
+        dv_max = self.max_lin_accel * dt
+        dw_max = self.max_ang_accel * dt
+        v = float(np.clip(v, self._prev_v - dv_max, self._prev_v + dv_max))
+        w = float(np.clip(w, self._prev_w - dw_max, self._prev_w + dw_max))
+        self._prev_v = v
+        self._prev_w = w
+
+        return v, w, dist_to_end

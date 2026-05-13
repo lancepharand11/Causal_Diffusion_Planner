@@ -5,7 +5,7 @@
 #SBATCH --tasks-per-node=1
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=32G
+#SBATCH --mem=96G
 #SBATCH --time=24:00:00
 #SBATCH --mail-user=l2pharan@uwaterloo.ca
 #SBATCH --mail-type=ALL
@@ -23,6 +23,11 @@ cd $SLURM_SUBMIT_DIR
 module load python/3.10
 module load gcc opencv
 
+export LKH_DIR="$HOME/projects/aip-sl2smith/lancep11/Causal_Diffusion_Planner/LKH-3.0.6"
+export PATH="$LKH_DIR:$PATH"
+command -v LKH >/dev/null || { echo "LKH not on PATH (looked in $LKH_DIR)"; ls -la "$LKH_DIR" 2>&1; exit 1; }
+echo "LKH found at: $(command -v LKH)"
+
 # create the virtual env on the compute node
 # from: https://docs.alliancecan.ca/wiki/Python#Installing_packages
 virtualenv --no-download "$SLURM_TMPDIR/env"
@@ -30,9 +35,10 @@ source "$SLURM_TMPDIR/env/bin/activate"
 
 pip install --no-index --upgrade pip
 pip install --no-index "setuptools<82"
-pip install --no-index -r baselines/SAMPolicy/requirements.txt
-pip install --no-deps "$REPO_ROOT/spfa"   # local source install, bypasses the index
+pip install --no-index --find-links="$HOME/wheels" -r baselines/SAMPolicy/requirements.txt
+pip install --no-index --find-links="$HOME/wheels" lkh tsplib95
 
+pip install --no-deps "$REPO_ROOT/spfa"   # local source install, bypasses the index
 
 pip check || echo "WARN: pip check reported issues"
 

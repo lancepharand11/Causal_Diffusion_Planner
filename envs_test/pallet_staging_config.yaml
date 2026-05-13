@@ -3,16 +3,23 @@
 # with single goal slots offset a small distance from each wall
 # 6 goals total
 
+
 goals:
-  # top row
-  - [-0.25,  0.27]
-  - [ 0.25,  0.27]
-  # bottom row
-  - [-0.25, -0.27]
-  - [ 0.25, -0.27]
-  # sides
-  - [-0.47,  0.00]
-  - [ 0.47,  0.00]
+  # top row -- slot +y pushes center north, leaves inner (south) edge at y=+0.21
+  - anchor: [-0.25, 0.21]
+    slots: [[0, 0.5]]
+  - anchor: [0.25, 0.21]
+    slots: [[0, 0.5]]
+  # bottom row -- slot -y pushes center south, leaves inner (north) edge at y=-0.21
+  - anchor: [-0.25, -0.21]
+    slots: [[0, -0.5]]
+  - anchor: [0.25, -0.21]
+    slots: [[0, -0.5]]
+  # sides -- slot +/-x pushes center outward, leaves inner edge at x=+/-0.41
+  - anchor: [-0.41, 0.00]
+    slots: [[-0.5, 0]]
+  - anchor: [0.41, 0.00]
+    slots: [[0.5, 0]]
 
 static_obstacles:
   - position: [0.0, 0.0]

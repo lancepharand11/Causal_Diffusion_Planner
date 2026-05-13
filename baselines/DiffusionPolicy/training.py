@@ -49,9 +49,9 @@ def init_distributed(train_ddp: bool):
 
     local_rank = rank % gpus_per_node
 
-    # dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-    # torch.cuda.set_device(local_rank)
-    # torch.backends.cudnn.benchmark = True
+    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    torch.cuda.set_device(local_rank)
+    torch.backends.cudnn.benchmark = True
 
     if rank == 0:
         print(
@@ -89,7 +89,7 @@ def main():
 
     # data
     parser.add_argument("--zarr_path", type=str, default="data_combined/merged.zarr")
-    parser.add_argument("--val_ratio", type=float, default=0.1)
+    parser.add_argument("--val_ratio", type=float, default=0.15)
     parser.add_argument("--max_train_episodes", type=int, default=None)
     parser.add_argument("--k_nearest", type=int, default=3,
                         help="K nearest non-target boxes tracked in obs")
@@ -106,7 +106,7 @@ def main():
     parser.add_argument("--diffusion_step_embed_dim", type=int, default=256)
 
     # noise scheduler
-    parser.add_argument("--scheduler_steps", type=int, default=100)
+    parser.add_argument("--scheduler_steps", type=int, default=1000)
     parser.add_argument(
         "--scheduler_beta_schedule",
         type=str,
@@ -115,17 +115,26 @@ def main():
     )
 
     # training loop
-    parser.add_argument("--epochs", type=int, default=1) # 1000 later
-    parser.add_argument("--batch_size", type=int, default=1024) # 64 later
+    parser.add_argument("--epochs", type=int, default=500)
+    parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--num_workers", type=int,
                         default=int(os.environ.get("SLURM_CPUS_PER_TASK", "0")))
-    parser.add_argument("--val_every", type=int, default=1)
-    parser.add_argument("--sample_every", type=int, default=5)
-    parser.add_argument("--ckpt_every", type=int, default=50)
+    parser.add_argument("--pin_memory", action="store_true", default=False)
+    parser.add_argument("--val_every", type=int, default=10)
+    parser.add_argument("--sample_every", type=int, default=10)
+    parser.add_argument("--ckpt_every", type=int, default=20)
 
     # logging / checkpointing
     parser.add_argument("--log_dir", type=str, default="logs/diffusion_policy")
     parser.add_argument("--ckpt_dir", type=str, default="checkpoints/diffusion_policy")
+
+    # env yaml -> geometry for segmented movable map + EDT
+    parser.add_argument("--env_config_path", type=str,
+                        default="envs_training/training_offline_methods/config.yaml")
+    parser.add_argument("--morph_aug_prob", type=float, default=0.4)
+    parser.add_argument("--morph_aug_kernel", type=int, default=3)
+    parser.add_argument("--pose_jitter_xy_std", type=float, default=0.005)
+    parser.add_argument("--pose_jitter_angle_std", type=float, default=0.05)
 
     args = parser.parse_args()
 
@@ -142,42 +151,46 @@ def main():
     os.makedirs(args.ckpt_dir, exist_ok=True)
 
     # ── DDP ──
-    # rank, local_rank = init_distributed(args.train_DDP)
-    rank = None
-    local_rank = None
+    rank, local_rank = init_distributed(args.train_DDP)
     if rank in (0, None):
         print(f"[Config] zarr_path      = {args.zarr_path}")
         print(f"[Config] horizon        = {args.horizon}")
         print(f"[Config] n_obs_steps    = {args.n_obs_steps}")
         print(f"[Config] n_action_steps = {args.n_action_steps}")
 
-    # ── dataset ──
-    dataset = Dataset(
-        zarr_path=args.zarr_path,
-        horizon=args.horizon,
-        n_obs=args.n_obs_steps,
-        k_nearest=args.k_nearest,
-        pad_before=args.n_obs_steps - 1,
-        pad_after=args.n_action_steps - 1,
-        seed=args.seed,
-        val_ratio=args.val_ratio,
-        max_train_episodes=args.max_train_episodes,
-    )
+    # ── env geometry (for segmented movable map + EDT in dataset) ──
+    # ! IMP: derive shapes from yaml so policy + DDP wrap happen before the
+    # heavy zarr load. Mirror trajectory_planner ordering. If dataset[0] runs
+    # pre-DDP, ranks desync (zarr I/O + pygame rasterization) and NCCL
+    # _verify_param_shape_across_processes times out at DDP wrap.
+    import yaml
+    env_cfg_path = os.path.abspath(os.path.expanduser(args.env_config_path))
+    with open(env_cfg_path, 'r') as f:
+        env_cfg = yaml.safe_load(f)
+    robot_body_polys = [env_cfg['robot']['vertices']]
+    robot_body_polys.extend(env_cfg['robot']['wheel_vertices'])
+    robot_body_polys.append(env_cfg['robot']['front_bumper_vertices'])
+    box_half_extent = float(env_cfg['box']['length']) / 2.0
+    occ_size = int(env_cfg['occ']['local_map_pixel_width'])
+    local_map_width = float(env_cfg['occ']['local_map_width'])
+    local_image_width = float(env_cfg['occ']['local_image_width'])
+    render_scale = float(env_cfg['render_scale'])
+    occ_ppm = occ_size / local_map_width
+    robot_radius_px = max(1, int(round(float(env_cfg['robot']['bumper_width']) / 2.0 * occ_ppm)))
 
-    # infer shape_meta and obs geometry from the first sample
-    sample = dataset[0]
-    shape_meta = build_shape_meta(sample)
-
-    obs = sample["obs"]
-    _, C, H, W       = obs["image"].shape         # (T, C, H, W)
-    _, H_m, W_m      = obs["static_map"].shape    # (1, H_m, W_m)
-    rgb_feat_dim      = 64                         # SpatialSoftmax output: 32 kp × 2
+    # rgb crop matches collector._build_local_rgb (and MultiBoxTestEnv.get_local_rgb):
+    # crop_px = round(local_image_width * render_scale)
+    C, H, W = 3, int(round(local_image_width * render_scale)), int(round(local_image_width * render_scale))
+    H_m, W_m = occ_size, occ_size
+    # static_map gets the EDT channel because robot_radius_px is set;
+    # movable_map is the 3-channel segmented map because robot_body_polys + box_half_extent are set.
+    static_n_ch, movable_n_ch = 2, 3
+    rgb_feat_dim = 64  # SpatialSoftmax: 32 kp * 2
 
     if rank in (0, None):
-        print(f"[Data]   dataset size    = {len(dataset)}")
-        print(f"[Data]   obs image shape = ({C}, {H}, {W})")
-        print(f"[Data]   occ map shape   = ({H_m}, {W_m})")
-        print(f"[Data]   action dim      = {shape_meta['action']['shape'][0]}")
+        print(f"[Data]   obs image shape    = ({C}, {H}, {W})")
+        print(f"[Data]   static_map shape   = ({static_n_ch}, {H_m}, {W_m})")
+        print(f"[Data]   movable_map shape  = ({movable_n_ch}, {H_m}, {W_m})")
 
     # ── obs encoder ──
     observation_space = gym.spaces.Box(low=0, high=255, shape=(C, H, W), dtype=np.uint8)
@@ -193,6 +206,8 @@ def main():
         map_feat_dim=64,
         skill_embed_dim=16,
         output_dim=512,
+        static_map_n_channels=static_n_ch,
+        movable_map_n_channels=movable_n_ch,
     )
 
     # ── noise scheduler ──
@@ -201,7 +216,8 @@ def main():
         beta_schedule=args.scheduler_beta_schedule,
     )
 
-    # ── policy ──
+    # ── policy (DDP wrap happens inside this ctor) ──
+    shape_meta = {"action": {"shape": (4,)}}  # robot_4d = [x, y, sin(theta), cos(theta)]
     policy = DiffusionUnetImagePolicy(
         shape_meta=shape_meta,
         noise_scheduler=noise_scheduler,
@@ -225,6 +241,31 @@ def main():
         print(f"[Model] trainable params (total):   {enc_params + mdl_params:,}", flush=True)
         print(f"[Train] Starting DiffusionPolicy training", flush=True)
 
+    # ── dataset (after DDP wrap so heavy zarr/pygame I/O can't desync ranks) ──
+    dataset = Dataset(
+        zarr_path=args.zarr_path,
+        horizon=args.horizon,
+        n_obs=args.n_obs_steps,
+        k_nearest=args.k_nearest,
+        pad_before=args.n_obs_steps - 1,
+        pad_after=args.n_action_steps - 1,
+        seed=args.seed,
+        val_ratio=args.val_ratio,
+        max_train_episodes=args.max_train_episodes,
+        robot_radius_px=robot_radius_px,
+        robot_body_polys=robot_body_polys,
+        box_half_extent=box_half_extent,
+        goal_render_half=box_half_extent,
+        occ_size=occ_size,
+        local_map_width=local_map_width,
+        morph_aug_prob=args.morph_aug_prob,
+        morph_aug_kernel=args.morph_aug_kernel,
+        pose_jitter_xy_std=args.pose_jitter_xy_std,
+        pose_jitter_angle_std=args.pose_jitter_angle_std,
+    )
+    if rank in (0, None):
+        print(f"[Data]   dataset size       = {len(dataset)}")
+
     policy.train(
         dataset=dataset,
         num_epochs=args.epochs,
@@ -235,9 +276,10 @@ def main():
         chkpoint_every=args.ckpt_every,
         run_dir=args.log_dir,
         chkpoint_dir=args.ckpt_dir,
+        pin_memory=args.pin_memory,
     )
 
-    # cleanup_distributed()
+    cleanup_distributed()
 
 
 if __name__ == "__main__":

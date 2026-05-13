@@ -8,11 +8,14 @@ from skimage.measure import approximate_polygon
 import spfa
 
 """
-from benchnpin
+Pixel-action -> SPFA-routed waypoint path decoder, adapted from benchnpin
+
+Used by both BoxPushSAMEnv (train) and SAMTestAdapter (test). Given a flat
+pixel index from the SAM policy and the current dilated c-space, returns a
+multi-waypoint path through free space (+ a final-leg move sign).
 """
 
-# Helper functions
-
+# helpers
 def restrict_heading_range(heading):
     return np.mod(heading + np.pi, 2 * np.pi) - np.pi
 
@@ -23,6 +26,7 @@ def heading_difference(heading1, heading2):
     return restrict_heading_range(heading1 - heading2)
 
 def position_to_pixel_indices(x, y, image_shape, local_map_pixels_per_meter):
+    """World (x, y) in m -> (i, j) pixel in global map. clamped to image bounds"""
     pixel_i = np.floor(image_shape[0] / 2 - y * local_map_pixels_per_meter).astype(np.int32)
     pixel_j = np.floor(image_shape[1] / 2 + x * local_map_pixels_per_meter).astype(np.int32)
     pixel_i = np.clip(pixel_i, 0, image_shape[0] - 1)
@@ -30,12 +34,21 @@ def position_to_pixel_indices(x, y, image_shape, local_map_pixels_per_meter):
     return pixel_i, pixel_j
 
 def pixel_indices_to_position(pixel_i, pixel_j, image_shape, local_map_pixels_per_meter):
+    """Inverse of position_to_pixel_indices"""
     x = (pixel_j - image_shape[1] / 2) / local_map_pixels_per_meter
     y = (image_shape[0] / 2 - pixel_i) / local_map_pixels_per_meter
     return x, y
 
 class SAMPositionController:
-    def __init__(self, cfg, robot_radius, map_width, map_height, 
+    """
+    Decodes a SAM pixel-action into an SPFA-routed multi-waypoint path through
+    the dilated c-space + a forward / reverse sign for the final leg.
+
+    Adapted from benchnpin's area_clearing SAM env. The caller is responsible
+    for keeping configuration_space + closest_cspace_indices in sync with the
+    current placed-box layout (rebuild on layout change).
+    """
+    def __init__(self, cfg, robot_radius, map_width, map_height,
                  configuration_space, configuration_space_thin, closest_cspace_indices,
                  local_map_pixel_width, local_map_width, local_map_pixels_per_meter,
                  turn_step_size, move_step_size, waypoint_moving_threshold, waypoint_turning_threshold):
@@ -58,12 +71,24 @@ class SAMPositionController:
         self.waypoint_turning_threshold = waypoint_turning_threshold
 
     def get_waypoints_to_spatial_action(self, robot_initial_position, robot_initial_heading, spatial_action):
-        ################################ Position Control ################################
+        """
+        Decode a flat pixel index into an SPFA-routed waypoint path.
+
+        args:
+            - robot_initial_position: [x, y] in world frame at action start
+            - robot_initial_heading: theta in world frame
+            - spatial_action: int in [0, N*N), flat idx into the local map
+
+        returns:
+            - path: (N, 3) [x, y, heading] waypoints through c-space.
+                    first entry == robot pose, last entry == target
+            - robot_move_sign: +1 forward, -1 reverse for the final approach leg
+        """
+        # position control
         robot_action = np.unravel_index(spatial_action, (self.local_map_pixel_width, self.local_map_pixel_width))
 
-        # compute target position for front of robot:
-        # computes distance from front of robot (not center), which is used to find the
-        # robot position and heading needed in order to place front over specified location
+        # target position for the FRONT of the robot (not center) -> used to find the
+        # robot position + heading needed to place the front over the specified pixel
         x_movement = -self.local_map_width / 2 + float(robot_action[1]) / self.local_map_pixels_per_meter
         y_movement = self.local_map_width / 2 - float(robot_action[0]) / self.local_map_pixels_per_meter
 
@@ -76,11 +101,16 @@ class SAMPositionController:
             robot_initial_position[1] + straight_line_dist * np.sin(straight_line_heading)
         ]
 
-        # bound the robot to the room
+        # bound robot to arena
+        # OLD: benchnpin used bound_x = sign * map_height / 2 (and the swap for y).
+        # fine on a square arena but flipped axes on our asymmetric one -> targets
+        # clipped to wrong side -> degenerate SPFA path -> robot freezes.
+        # bound_x = np.sign(robot_target_front_position[0]) * self.map_height / 2
+        # bound_y = np.sign(robot_target_front_position[1]) * self.map_width / 2
         diff = np.asarray(robot_target_front_position) - np.asarray(robot_initial_position)
         ratio_x, ratio_y = (1, 1)
-        bound_x = np.sign(robot_target_front_position[0]) * self.map_height / 2
-        bound_y = np.sign(robot_target_front_position[1]) * self.map_width / 2
+        bound_x = np.sign(robot_target_front_position[0]) * self.map_width / 2
+        bound_y = np.sign(robot_target_front_position[1]) * self.map_height / 2
         if abs(robot_target_front_position[0]) > abs(bound_x):
             ratio_x = (bound_x - robot_initial_position[0]) / (robot_target_front_position[0] - robot_initial_position[0])
         if abs(robot_target_front_position[1]) > abs(bound_y):
@@ -128,6 +158,10 @@ class SAMPositionController:
         return path, robot_move_sign
     
     def shortest_path(self, source_position, target_position, check_straight=False, configuration_space=None):
+        """
+        SPFA shortest path through c-space, sparsified to a few waypoints.
+        check_straight=True shortcuts to a 2-point path when the line of sight is clear.
+        """
         if configuration_space is None:
             configuration_space = self.configuration_space
 
@@ -185,4 +219,5 @@ class SAMPositionController:
         return path
     
     def closest_valid_cspace_indices(self, i, j):
+        """Nearest free pixel to (i, j) from the precomputed EDT index"""
         return self.closest_cspace_indices[:, i, j]

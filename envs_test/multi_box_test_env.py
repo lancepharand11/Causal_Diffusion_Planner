@@ -18,6 +18,7 @@ from envs_common.common.renderer import Renderer
 from envs_common.common.robot import Robot
 from envs_common.common.sim_utils import generate_sim_agent
 from trajectory_planner.planner_components.trajectory_decoder import CausalTrajDecoder
+from tsp_planner.planner import TSPPlanner
 import skills.types
 
 # collision types (same as training env)
@@ -33,31 +34,30 @@ R = lambda theta: np.array(
 
 class MultiBoxTestEnv(BaseEnv):
     """
-    Multi-box test environment base class and shared evaluation loop.
+    Multi-box test environment base class + shared evaluation loop.
 
-    All test environments inherit this and only override class-level configuration:
-        DEFAULT_TEST_CFG — filename of the test config YAML (in envs_test/)
-        CAPTION — pygame window caption
-        ENV_LABEL — label for summary prints
+    All test envs inherit this and override class-level config:
+        DEFAULT_TEST_CFG -> filename of the test config YAML (in envs_test/)
+        CAPTION -> pygame window caption
+        ENV_LABEL -> label for summary prints
 
     Fixed goal slots loaded from a test-specific YAML config.
     N boxes spawned at random positions every episode.
 
     Inference loop:
-        1. Skill decomp: GTSP/TSP Planner OR Greedy assignment (nearest unplaced box to robot -> nearest unassigned goal) 
-        2. Build observation via ObsBuilder (placed boxes are in static map)
-        3. Sample trajectory from the diffusion planner
-        4. Execute via PositionController (one full chunk, then replan)
-            - may change this
-        5. After each segment: check placement, check placed box integrity
-        6. Repeat until all boxes placed or max steps
+        1. skill decomp: TSP planner OR greedy assignment (nearest unplaced box to robot -> nearest unassigned goal)
+        2. build obs via ObsBuilder (placed boxes baked into static map)
+        3. sample traj from the diffusion planner
+        4. execute via PositionController (one full chunk, then replan)
+        5. after each segment -> check placement, check placed box integrity
+        6. repeat until all boxes placed or max steps
     """
-    # !IMP: subclasses must override
+    # ! IMP: subclasses must override
     DEFAULT_TEST_CFG = None
     CAPTION = "Multi-Box Test"
     ENV_LABEL = "Multi-Box"
 
-    VALID_STRATEGIES = {"greedy", "gtsp"}
+    VALID_STRATEGIES = {"greedy", "tsp"}
 
     def __init__(self, base_cfg_path=None, test_cfg_path=None,
                  goal_tolerance=None, render_on=True,
@@ -74,7 +74,7 @@ class MultiBoxTestEnv(BaseEnv):
         with open(base_cfg_path, "r") as f:
             self.cfg = yaml.safe_load(f)
 
-        # test env config has fixed goals + maybe static obstacles
+        # test env config -> fixed goals + maybe static obstacles
         if test_cfg_path is None:
             test_cfg_path = os.path.join(
                 os.path.dirname(__file__), self.DEFAULT_TEST_CFG)
@@ -100,8 +100,26 @@ class MultiBoxTestEnv(BaseEnv):
         self.goal_margin = 1.5 * self.robot_width
         self.box_margin = 2.0 * self.robot_width
 
-        # test config info 
-        self.goal_positions = [tuple(g) for g in self.test_cfg["goals"]]
+        # test config info
+        # goals declared as {anchor: [x, y], slots: [[i, j], ...]} entries.
+        # world pos = anchor + (i, j) * spacing, where
+        #   spacing = max(box_l, box_w) + 2*goal_tolerance + goal_spacing_eps
+        # -> adjacent slots share an exact edge when eps=0 (the default).
+        # ! IMP: nonzero eps is a sub-pixel gap that renders inconsistently via
+        # to_pygame's int() truncation -> keep at 0 unless eps is a whole number
+        # of render-scale pixels. slot offsets may be floats (e.g. +/-0.5 for
+        # symmetric pairs). entry without `slots` collapses to a single goal at the anchor.
+        spacing_eps = float(self.test_cfg.get("goal_spacing_eps", 0.0))
+        spacing = (max(self.box_length, self.box_width)
+                   + 2.0 * self.goal_tolerance + spacing_eps)
+        self.goal_positions = []
+        for entry in self.test_cfg["goals"]:
+            ax, ay = entry["anchor"]
+            slots = entry.get("slots", [[0.0, 0.0]])
+            for si, sj in slots:
+                self.goal_positions.append(
+                    (ax + si * spacing, ay + sj * spacing)
+                )
         self.n_goals = len(self.goal_positions)
         self.static_obstacle_specs = self.test_cfg.get("static_obstacles") or []
         # per-env timeout for the outer plan-step loop; falls back to 600 if the
@@ -134,9 +152,9 @@ class MultiBoxTestEnv(BaseEnv):
 
         # skills
         self.disengage_radius = self.cfg["skills"]["disengage_radius"]
-        # Distance below which we proactively flip to PushBoxToGoal even without contact.
-        # Independent of disengage_radius (which is the hysteresis "stay in push" threshold).
-        # Defaults to disengage_radius if not in yaml; tune larger to enter push earlier.
+        # distance below which we proactively flip to PushBoxToGoal even w/o contact.
+        # independent of disengage_radius (which is the hysteresis "stay in push" threshold).
+        # defaults to disengage_radius if not in yaml -> tune larger to enter push earlier
         self.skill_switch_threshold = self.cfg["skills"].get(
             "skill_switch_threshold", self.disengage_radius
         )
@@ -160,6 +178,10 @@ class MultiBoxTestEnv(BaseEnv):
         # set by mark_box_placed (e.g. via auto-check inside step()) to signal the
         # test loop to abandon the current plan and replan with updated state
         self.replan_now = False
+        # cached alternating (box_idx, goal_idx) pairs from a single TSP solve at
+        # episode start. None until first _tsp_next_assignment call; [] sentinel
+        # = TSP failed for this episode, stay on greedy fallback.
+        self._tsp_tour_pairs = None
 
         if not pygame.get_init():
             pygame.init()
@@ -244,9 +266,7 @@ class MultiBoxTestEnv(BaseEnv):
             )
 
     def _spawn_boxes(self):
-        """
-        Spawn one box per goal at random positions (away from goals, obstacles, each other)
-        """
+        """Spawn one box per goal at random positions (away from goals, obstacles, each other)"""
         n = self.n_goals
         self.box_shapes = []
         self.box_bodies = []
@@ -265,7 +285,7 @@ class MultiBoxTestEnv(BaseEnv):
         box_verts = [(-half_l, -half_w), (half_l, -half_w),
                      (half_l, half_w), (-half_l, half_w)]
 
-        # used * 1.8 in training env and had good separation 
+        # 1.8x in training env gave good separation
         min_sep = max(self.box_length, self.box_width) * 1.8
 
         placed = 0
@@ -356,24 +376,36 @@ class MultiBoxTestEnv(BaseEnv):
             wheel_vertices_list=self.robot_cfg.get("wheel_vertices"),
             front_bumper_vertices=self.robot_cfg.get("front_bumper_vertices"),
         )
-        agent_shape.collision_type = COL_ROBOT
+        # ! IMP: tag the octagon body + bumper w/ COL_ROBOT so the wall handler
+        # actually fires on the bumper (otherwise it has collision_type=0 and
+        # the bumper drives through walls / static obstacles).
+        # wheels are flipped to sensors so they don't collide w/ anything -> a
+        # box that squeezed past the bumper corner into the body gap won't get
+        # trapped by the wheels on reverse
+        for s in agent_shape.body.shapes:
+            if s.sensor:
+                continue
+            if getattr(s, "label", None) == "wheel":
+                s.sensor = True
+                continue
+            s.collision_type = COL_ROBOT
         robot_length = float(self.robot.vertices[:, 0].max() - self.robot.vertices[:, 0].min())
         self.register_robot(agent_shape.body, (robot_length, self.robot_width))
 
     def compute_next_assignment(self):
         """
-        Calls the subtask planner for the next assignment
+        Dispatch to the configured subtask-assignment strategy.
         returns: (box_idx, goal_idx) or (None, None) if all placed
         """
         if self.assignment_strategy == "greedy":
             return self._greedy_next_assignment()
-        elif self.assignment_strategy == "gtsp":
-            return self._gtsp_next_assignment()
+        elif self.assignment_strategy == "tsp":
+            return self._tsp_next_assignment()
 
     def _greedy_next_assignment(self):
         """
-        Greedy: nearest unplaced box to robot -> nearest unassigned goal for that box.
-        from collector.py
+        Greedy -> nearest unplaced box to robot, then nearest unassigned goal for that box.
+        Same convention as collector.py.
         """
         robot_pos = np.array(self._robot.position)
 
@@ -405,82 +437,139 @@ class MultiBoxTestEnv(BaseEnv):
 
         return best_box, best_goal
 
-    def _gtsp_next_assignment(self):
+    def _tsp_next_assignment(self):
         """
-        TODO: implement GTSP solver
-        
-        Expected output:
-            - ordered list of (box_idx, goal_idx) for all remaining boxes
-            - return the first pair and store self.assignments[box_idx] = goal_idx
+        Solve the TSP once at the start of the episode and cache the ordered
+        (box_idx, goal_idx) pairs. Subsequent calls just pop the next pair whose
+        box hasn't been placed yet. Falls back to greedy if TSP fails or returns
+        a malformed (non-alternating) tour -> e.g. when N boxes != M goals,
+        which happens when _spawn_boxes can't fit all boxes in a tight layout.
+
+        Mirrors envs_training/training_offline_methods/env.py so test-time
+        ordering matches what SAM/guide-policy saw at train time.
         """
-        raise NotImplementedError(
-            "GTSP planner not yet implemented. Use assignment_strategy='greedy'."
-        )
+        if self._tsp_tour_pairs is None:
+            self._tsp_tour_pairs = self._solve_tsp_tour_or_fallback()
+
+        if not self._tsp_tour_pairs:
+            # TSP failed earlier this episode -> stay on greedy
+            return self._greedy_next_assignment()
+
+        for box_idx, goal_idx in self._tsp_tour_pairs:
+            if box_idx in self.placed_boxes:
+                continue
+            if box_idx not in self.assignments:
+                self.assignments[box_idx] = goal_idx
+            return box_idx, goal_idx
+
+        return None, None
+
+    def _solve_tsp_tour_or_fallback(self):
+        """
+        Run the TSP solver and parse the alternating box->goal tour. Returns
+        a list of (box_idx, goal_idx) pairs on success, or an empty list on
+        any failure (TSP exception, malformed tour, missing LKH binary, etc.)
+        signalling the caller to fall back to greedy for the rest of this episode.
+        """
+        try:
+            planner = TSPPlanner()
+            planner.snapshot(self.get_world_state(), self.attribute_dict)
+            n_boxes = len(planner.state.boxes)
+            n_goals = len(planner.state.goals)
+            if n_boxes != n_goals:
+                raise RuntimeError(
+                    f"TSP requires balanced boxes/goals; got {n_boxes} boxes "
+                    f"and {n_goals} goals (likely _spawn_boxes couldn't fit "
+                    f"all boxes in the random layout)."
+                )
+
+            tour = planner.solve()  # ["start", "box_a", "goal_x", ..., "end"]
+            body = tour[1:-1]
+            if len(body) % 2 != 0:
+                raise RuntimeError(
+                    f"TSP returned non-alternating tour of length {len(body)}: {tour}"
+                )
+
+            pairs = []
+            for i in range(0, len(body), 2):
+                a, b = body[i], body[i + 1]
+                if not (a.startswith("box_") and b.startswith("goal_")):
+                    raise RuntimeError(
+                        f"TSP tour pair ({a}, {b}) is not box->goal; tour={tour}"
+                    )
+                pairs.append((int(a.split("_")[1]), int(b.split("_")[1])))
+
+            print(f"  TSP tour: " + " -> ".join(
+                [f"box_{b}@goal_{g}" for b, g in pairs]
+            ))
+            return pairs
+        except Exception as e:
+            print(f"  [WARN] TSP failed ({type(e).__name__}: {e}); "
+                  f"falling back to greedy for the rest of this episode.")
+            return []
 
     def check_box_at_goal(self, box_idx, goal_idx):
         """
         True if box center is within tolerance of goal AND robot is disengaged.
-        The disengage check prevents triggering while the robot is still pushing.
+        ! IMP: disengage check prevents triggering while the robot is still pushing.
         """
         body = self.box_bodies[box_idx]
         bx, by = body.position
         gx, gy = self.goal_positions[goal_idx]
 
-        # first check if in the zone 
         in_zone = abs(bx - gx) < self.goal_tolerance and abs(by - gy) < self.goal_tolerance
         if not in_zone:
             return False
 
-        # before counting it as placed, robot needs to back away first
+        # robot needs to back away before we confirm placement
         rx, ry = self._robot.position
         dist = math.hypot(rx - bx, ry - by)
         return dist >= self.disengage_radius
 
     def mark_box_placed(self, box_idx, goal_idx):
+        """
+        Record a placement and signal the outer test loop to replan.
+        """
         body = self.box_bodies[box_idx]
         self.placed_boxes.add(box_idx)
         self.filled_goals.add(goal_idx)
         self.placed_box_poses[box_idx] = (body.position.x, body.position.y, body.angle)
-        # parity w/ training env: clear current target so step()'s auto-check
+        # parity w/ training env -> clear current target so step()'s auto-check
         # doesn't keep firing on this index until the test loop assigns next
         if box_idx == self.current_box_idx:
             self.current_box_idx = None
             self.current_goal_idx = None
             self.current_skill = None
-        # signal the test loop: abandon current (now-stale) plan and replan with
+        # signal the test loop -> abandon current (now-stale) plan and replan w/
         # updated static_map (this box is now an obstacle, not movable)
         self.replan_now = True
 
     def _freeze_placed_boxes(self):
-        """Zero velocity of placed boxes so they stay -> just in case"""
+        """Zero velocity of placed boxes so they stay put -> just in case"""
         for idx in self.placed_boxes:
             b = self.box_bodies[idx]
             b.velocity = Vec2d(0, 0)
             b.angular_velocity = 0
 
     def check_placed_box_integrity(self):
-        """
-        Detect if any placed box was disturbed -> flag episode for discard.
-        Checks position drift, robot contact, and box-on-box contact (another
-        box pushed into a placed box).
-        returns: True if discard triggered
-        """
-        for idx, (px, py, pa) in self.placed_box_poses.items():
+        """Detect if any placed box was knocked OUT of its goal zone -> flag episode for discard"""
+        # OLD: failed on any disturbance (position drift > 0.05m, robot contact,
+        # or box-on-box contact) -> changed cuz stacked box pushes to goal got marked as discard
+        for idx in self.placed_box_poses.keys():
+            goal_idx = self.assignments.get(idx)
+            if goal_idx is None:
+                continue
             b = self.box_bodies[idx]
-            if math.hypot(b.position.x - px, b.position.y - py) > 0.05:
-                self.episode_discard = True
-                return True
-            if self._in_contact_w_robot(b):
-                self.episode_discard = True
-                return True
-            if self._placed_box_hit_by_other_box(b):
+            gx, gy = self.goal_positions[goal_idx]
+            if (abs(b.position.x - gx) >= self.goal_tolerance
+                    or abs(b.position.y - gy) >= self.goal_tolerance):
                 self.episode_discard = True
                 return True
 
         return False
 
     def _placed_box_hit_by_other_box(self, placed_body):
-        """True if any other box is in contact with this placed box."""
+        """True if any other box is in contact w/ this placed box"""
         in_contact = [False]
 
         def check(arbiter):
@@ -509,6 +598,7 @@ class MultiBoxTestEnv(BaseEnv):
         self.debug_no_guidance_path = None
         self.episode_discard = False
         self.replan_now = False
+        self._tsp_tour_pairs = None
 
         if seed is not None:
             random.seed(seed)
@@ -532,7 +622,7 @@ class MultiBoxTestEnv(BaseEnv):
             }
         self.build_attribute_dict(goal_regions)
 
-        # settle physics -> noticed bench npin did this
+        # settle physics -> benchnpin does this too
         for _ in range(500):
             self.space.step(self.physics_dt)
 
@@ -559,9 +649,8 @@ class MultiBoxTestEnv(BaseEnv):
         Advance sim by one render frame (render_dt seconds).
 
         args:
-            action: (fwd_vel, ang_vel)
-        returns:
-            state, info
+            - action: (fwd_vel, ang_vel)
+        returns: (state, info)
         """
         fwd_vel, ang_vel = action
         self.step_count += 1
@@ -578,8 +667,8 @@ class MultiBoxTestEnv(BaseEnv):
         if not self.episode_discard and self.placed_boxes:
             self.check_placed_box_integrity()
 
-        # parity w/ training env: auto-check placement on the current target every step
-        # (the outer test loop also checks at segment end, but that's a sparse window)
+        # parity w/ training env -> auto-check placement on the current target every step
+        # (outer test loop also checks at segment end, but that's a sparse window)
         if (self.current_box_idx is not None
                 and self.current_goal_idx is not None
                 and self.current_box_idx not in self.placed_boxes):
@@ -603,16 +692,17 @@ class MultiBoxTestEnv(BaseEnv):
         return np.array([b.position.x, b.position.y], dtype=np.float32)
 
     def dist_robot_to_box(self, idx):
+        """Euclidean distance from robot to box[idx] in meters"""
         rx, ry = self._robot.position
         bx, by = self.box_bodies[idx].position
         return math.hypot(rx - bx, ry - by)
 
     def get_k_nearest_unplaced(self, target_box_idx, k):
         """
-        Get positions of K nearest unplaced non-target boxes
+        Get positions of K nearest unplaced non-target boxes.
 
         returns:
-            - positions: (K, 2), padded with 0s for empty slots
+            - positions: (K, 2), padded w/ 0s for empty slots
             - mask: (K,) bool, True for valid slots
         """
         robot_pos = np.array(self._robot.position)
@@ -637,18 +727,75 @@ class MultiBoxTestEnv(BaseEnv):
 
         return positions, mask
 
-    def render(self):
+    def render(self, highlight_goal=True, show_goals=True, show_goal_labels=True,
+               show_hud=True, show_path=True, update_display=True):
+        """
+        Render scene w/ optional overlays. Toggle off for clean RGB capture.
+        ! IMP: signature matches the training env so DP train / test rendering paths agree.
+        """
         if not self.render_on or self.renderer is None:
             return
 
         self.renderer.window.fill(self.renderer.background_color)
-        self._draw_goals()
-        self._draw_shapes()
-        self._draw_planned_path()
-        self._draw_hud()
-        pygame.display.update()
+        if show_goals:
+            self._draw_goals(highlight_current=highlight_goal, show_labels=show_goal_labels)
+        self._draw_shapes(highlight_target=highlight_goal)
+        if show_path:
+            self._draw_planned_path()
+        if show_hud:
+            self._draw_hud()
+        if update_display:
+            pygame.display.update()
 
-    def _draw_goals(self):
+    def get_rgb_array(self, size=None):
+        """Current frame as (H, W, 3) uint8. Call after render(update_display=False) for clean capture"""
+        return self.renderer.get_rgb_array(size=size)
+
+    def get_local_rgb(self):
+        """
+        Robot-centric RGB crop matching collector._build_local_rgb (rotated to robot up).
+        crop_px = round(local_image_width * render_scale), background fill = 245.
+        Used by Diffusion Policy only
+        """
+        from scipy.ndimage import map_coordinates
+
+        # clean global frame -> no HUD, no path, no target highlight
+        self.render(highlight_goal=False, show_goals=True, show_goal_labels=False,
+                    show_hud=False, show_path=False, update_display=False)
+        rgb_global = self.renderer.get_rgb_array()
+
+        rx, ry = self._robot.position
+        ra = self._robot.angle
+
+        local_image_width = float(self.cfg["occ"]["local_image_width"])
+        crop_px = int(round(local_image_width * self.render_scale))
+        half = crop_px / 2.0
+        ppm = self.render_scale
+
+        out_r, out_c = np.mgrid[:crop_px, :crop_px].astype(np.float64)
+        local_right = (out_c - half) / ppm
+        local_fwd = (half - out_r) / ppm
+
+        sin_a = math.sin(ra)
+        cos_a = math.cos(ra)
+        dx = local_right * sin_a + local_fwd * cos_a
+        dy = -local_right * cos_a + local_fwd * sin_a
+
+        pygame_w = self.renderer.pygame_w
+        pygame_h = self.renderer.pygame_h
+        g_col = (rx + dx) * ppm + pygame_w / 2.0
+        g_row = pygame_h / 2.0 - (ry + dy) * ppm
+
+        coords = [g_row, g_col]
+        rgb_local = np.zeros((crop_px, crop_px, 3), dtype=np.uint8)
+        for ch in range(3):
+            rgb_local[:, :, ch] = map_coordinates(
+                rgb_global[:, :, ch], coords,
+                order=1, mode='constant', cval=245,
+            ).astype(np.uint8)
+        return rgb_local
+
+    def _draw_goals(self, highlight_current=True, show_labels=True):
         half_side = max(self.box_length, self.box_width) / 2 + self.goal_tolerance
 
         for i, gpos in enumerate(self.goal_positions):
@@ -657,7 +804,7 @@ class MultiBoxTestEnv(BaseEnv):
             if i in self.filled_goals:
                 fill = (0, 200, 0, 160)
                 border = (0, 200, 0, 255)
-            elif i == self.current_goal_idx:
+            elif highlight_current and i == self.current_goal_idx:
                 fill = (255, 255, 0, 140)
                 border = (255, 200, 0, 255)
             else:
@@ -679,13 +826,14 @@ class MultiBoxTestEnv(BaseEnv):
             self.renderer.window.blit(surf, (0, 0))
             pygame.draw.polygon(self.renderer.window, border, corners, 2)
 
-            cx, cy = self.renderer.to_pygame((gx, gy))
-            font = pygame.font.SysFont(None, 18)
-            txt = font.render(f"G{i}", True, (0, 0, 0))
-            self.renderer.window.blit(txt, (cx - 8, cy - 7))
+            if show_labels:
+                cx, cy = self.renderer.to_pygame((gx, gy))
+                font = pygame.font.SysFont(None, 18)
+                txt = font.render(f"G{i}", True, (0, 0, 0))
+                self.renderer.window.blit(txt, (cx - 8, cy - 7))
 
-    def _draw_shapes(self):
-        """Draw pymunk shapes with target box highlighting"""
+    def _draw_shapes(self, highlight_target=True):
+        """Draw pymunk shapes. Target box highlight toggled off for clean RGB capture"""
         static_labels = {"wall", "obstacle"}
         all_poly = [s for s in self.space.shapes if isinstance(s, pymunk.Poly)]
         statics = [s for s in all_poly if getattr(s, "label", "") in static_labels]
@@ -693,7 +841,7 @@ class MultiBoxTestEnv(BaseEnv):
         dyn_sensor = [s for s in all_poly if getattr(s, "label", "") not in static_labels and s.sensor]
 
         target_body = None
-        if self.current_box_idx is not None:
+        if highlight_target and self.current_box_idx is not None:
             target_body = self.box_bodies[self.current_box_idx]
 
         for shape in statics + dyn_solid + dyn_sensor:
@@ -743,20 +891,33 @@ class MultiBoxTestEnv(BaseEnv):
 
 def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_on,
              goal_tolerance=None, trained_DDP=True, seed=42,
-             assignment_strategy="greedy", debug_plot_no_guidance=False):
+             assignment_strategy="greedy", debug_plot_no_guidance=False,
+             n_comp=None, b_s=40, top_n=5, probe_b_s=4, cfg_scale=2.0,
+             guidance_method=None, sam_cfg_path=None):
     """
-    Run multi-box push evaluation with the given env class.
+    Run multi-box push evaluation w/ the given env class.
 
     args:
         - env_cls: MultiBoxTestEnv subclass to instantiate
-        - model_type: 'interleave' or 'sequential'
-        - ckpt_path: path to diffusion model checkpoint
+        - model_type: 'interleave', 'sequential', 'compdiffuser', 'sam', or 'Diffusion Policy'
+        - ckpt_path: path to model checkpoint
         - n_episodes: number of test episodes
-        - apply_guidance: do guidance based sampling
+        - apply_guidance: do guidance based sampling (interleave / sequential only)
         - goal_tolerance: override goal tolerance (meters). None = use config default
-        - trained_DDP: whether checkpoint was trained with DDP
+        - trained_DDP: whether checkpoint was trained w/ DDP (diffusion models only)
         - seed: random seed
-        - assignment_strategy: 'greedy' or 'gtsp'
+        - assignment_strategy: 'greedy' or 'tsp'
+        - n_comp: # of CompDiffuser chunks to compose. defaults to policy.K.
+                  total plan length = n_comp * t_max - (n_comp-1) * h_o.
+        - b_s: # of joint candidate trajectories sampled for the real plan
+        - top_n: # of best-by-seam-distance candidates blended into the final traj
+        - probe_b_s: # of candidates for the cheap "probe" sample used to discover
+                     the model's preferred push direction (refines q_g for the real plan).
+                     0 -> disable the probe and use the straight-line heuristic.
+        - cfg_scale: CFG guidance weight (compdiffuser only)
+        - sam_cfg_path: path to SAM env config yaml (obs / action geometry + controller params).
+                        defaults to envs_training/training_SAM_policy/config.yaml.
+
     """
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -769,34 +930,46 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     with open(base_cfg_path, "r") as f:
         cfg = yaml.safe_load(f)
 
-    render_env = None
+    if model_type == "sam":
+        return _evaluate_sam(
+            env_cls=env_cls, ckpt_path=ckpt_path, n_episodes=n_episodes,
+            render_on=render_on, goal_tolerance=goal_tolerance, seed=seed,
+            assignment_strategy=assignment_strategy,
+            base_cfg_path=base_cfg_path, sam_cfg_path=sam_cfg_path,
+        )
 
     # load model
-    from trajectory_planner.eval_config import SequentialEvalConfig, InterleaveEvalConfig
-
     if model_type == "interleave":
+        from trajectory_planner.eval_config import InterleaveEvalConfig
         from trajectory_planner.interleave_diffusion import InterleaveDiffusionPlanner
         eval_cfg = InterleaveEvalConfig(seed=seed)
         policy = InterleaveDiffusionPlanner.from_checkpoint(
             ckpt_path, eval_cfg, trained_DDP=trained_DDP)
     elif model_type == "sequential":
+        from trajectory_planner.eval_config import SequentialEvalConfig
         from trajectory_planner.sequential_diffusion import SequentialDiffusionPlanner
         eval_cfg = SequentialEvalConfig(seed=seed)
         policy = SequentialDiffusionPlanner.from_checkpoint(
             ckpt_path, eval_cfg, trained_DDP=trained_DDP)
+    elif model_type == "compdiffuser":
+        from baselines.CompDiffuser.eval_config import EvalConfig as CompDiffEvalConfig
+        from baselines.CompDiffuser.planner import CompDiffuser
+        eval_cfg = CompDiffEvalConfig(seed=seed)
+        policy = CompDiffuser.from_checkpoint(
+            ckpt_path, eval_cfg, trained_DDP=trained_DDP)
     elif model_type == "Diffusion Policy":
         from baselines.DiffusionPolicy.policy import DiffusionUnetImagePolicy, EvalConfig
-        eval_cfg = EvalConfig()
+        eval_cfg = EvalConfig(seed=seed)
         policy = DiffusionUnetImagePolicy.from_checkpoint(
             ckpt_path, eval_cfg, trained_DDP=trained_DDP)
-        render_env = BoxPushTrainEnv()
-        render_env.reset(seed=eval_cfg.seed)
     else:
         raise ValueError(f"Unknown model_type: {model_type}")
 
     policy.model.eval()
     policy.ema_model.eval()
     device = policy.device
+
+    is_dp = (model_type == "Diffusion Policy")
 
     n_params = sum(p.numel() for p in policy.ema_model.parameters())
     print(f"Model params: {n_params:,}")
@@ -809,18 +982,37 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         debug_plot_no_guidance=debug_plot_no_guidance,
     )
 
-    occ_cfg = cfg["occ"]
-    obs_builder = ObsBuilder(
-        occ_size=occ_cfg["local_map_pixel_width"],
-        local_map_width=occ_cfg["local_map_width"],
-        k_nearest=policy.k_nearest,
-        n_obs_steps=policy.n_obs_steps,
-        dilate_static=occ_cfg.get("dilate_static", False),
-        robot_radius=cfg["robot"]["bumper_width"] / 2,
-        # Required for the 3-channel segmented movable map [robot, target_box, goal_slot]
-        goal_half_extent=cfg["box"]["length"] / 2.0,
-        to_robot_frame=(model_type != "Diffusion Policy"),
-    )
+    # CompDiffuser plans entire traj in 1 shot q_s -> q_g w/o env conditioning
+    # so it skips the ObsBuilder + k-nearest setup
+    if model_type == "compdiffuser":
+        obs_builder = None
+        k_nearest = 0
+        if n_comp is None:
+            n_comp = policy.K
+        # OLD: T_per_chunk = max(policy.h_o + 2, policy.t_max // 2)
+        # chunk length is fixed at policy.t_max; n_comp is the only knob for
+        # plan length. Total length = n_comp * t_max - (n_comp - 1) * h_o.
+        L_total = n_comp * policy.t_max - (n_comp - 1) * policy.h_o
+        print(f"CompDiffuser: n_comp={n_comp}, t_max={policy.t_max}, "
+              f"h_o={policy.h_o}, L_total={L_total}, "
+              f"b_s={b_s}, top_n={top_n}, probe_b_s={probe_b_s}, cfg_scale={cfg_scale}")
+    else:
+        occ_cfg = cfg["occ"]
+        # DP is trained on world-frame robot / target / movable trajectories 
+        # the trajectory planner baselines train on robot-frame
+        # ObsBuilder.to_robot_frame switches between
+        obs_builder = ObsBuilder(
+            occ_size=occ_cfg["local_map_pixel_width"],
+            local_map_width=occ_cfg["local_map_width"],
+            k_nearest=policy.k_nearest,
+            n_obs_steps=policy.n_obs_steps,
+            dilate_static=occ_cfg.get("dilate_static", False),
+            robot_radius=cfg["robot"]["bumper_width"] / 2,
+            # Required for the 3-channel segmented movable map [robot, target_box, goal_slot]
+            goal_half_extent=cfg["box"]["length"] / 2.0,
+            to_robot_frame=(not is_dp),
+        )
+        k_nearest = policy.k_nearest
 
     controller = PositionController(
         map_width=cfg["arena"]["width"],
@@ -832,79 +1024,26 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     obs_dt = cfg["sim"]["obs_dt"]
     render_dt = 1.0 / cfg.get("render_fps", 30)
     frames_per_segment = int(round(obs_dt / render_dt))
-    Tp = policy.n_future_steps
-    k_nearest = policy.k_nearest
     # per-env, comes from the test yaml (fallback 600). See <env>_config.yaml.
     max_plan_steps = env.max_plan_steps
 
-    clock = pygame.time.Clock() if render_on else None  # need this to cap frame rate
+    clock = pygame.time.Clock() if render_on else None  # to cap frame rate
 
     successes = 0
     results = []
 
-    def _get_img(render_env):
-        """Return a fresh robot-centric RGB crop for Diffusion Policy, else None."""
-        if model_type == "Diffusion Policy":
-            return _build_local_rgb(_render_clean_global(render_env), render_env)
-        return None
-
-    def _render_clean_global(render_env):
-        """Render a clean frame with green goal slots but no target highlight, goal labels, or HUD."""
-        render_env.render(highlight_goal=False, show_goals=True, show_goal_labels=False,
-                        show_hud=False, update_display=False)
-        return render_env.get_rgb_array()
-
-    def _build_local_rgb(rgb_global, render_env):
-        """
-        Robot-centric RGB crop with same rotation as occupancy maps (robot facing up).
-        Extracts a rotated crop centered on the robot at the global render resolution.
-        """
-        from scipy.ndimage import map_coordinates
-
-        rx, ry = env._robot.position
-        ra = env._robot.angle
-
-        crop_px = 375  # must match training data resolution (zarr rgb: 375×375)
-        half = crop_px / 2.0
-        ppm = env.render_scale
-
-        # output pixel grids
-        out_r, out_c = np.mgrid[:crop_px, :crop_px].astype(np.float64)
-
-        # output pixel -> local meters (robot centered, facing up)
-        local_right = (out_c - half) / ppm
-        local_fwd = (half - out_r) / ppm
-
-        # local -> world offset (inverse of _world_to_local_px rotation)
-        sin_a = math.sin(ra)
-        cos_a = math.cos(ra)
-        dx = local_right * sin_a + local_fwd * cos_a
-        dy = -local_right * cos_a + local_fwd * sin_a
-
-        # world -> global render pixel (centered renderer)
-        pygame_w = render_env.renderer.pygame_w
-        pygame_h = render_env.renderer.pygame_h
-        g_col = (rx + dx) * ppm + pygame_w / 2.0
-        g_row = pygame_h / 2.0 - (ry + dy) * ppm
-
-        # bilinear sample per channel (cval=245 matches renderer background)
-        coords = [g_row, g_col]
-        rgb_local = np.zeros((crop_px, crop_px, 3), dtype=np.uint8)
-        for ch in range(3):
-            rgb_local[:, :, ch] = map_coordinates(
-                rgb_global[:, :, ch], coords,
-                order=1, mode='constant', cval=245,
-            ).astype(np.uint8)
-
-        return rgb_local
+    # robot-centric RGB crop is only needed for Diffusion Policy -> otherwise skip render
+    def _capture_rgb():
+        return env.get_local_rgb() if is_dp else None
 
     for ep in range(n_episodes):
         env.reset(seed=seed + ep)
-        obs_builder.reset()
+        if obs_builder is not None:
+            obs_builder.reset()
 
         current_box_idx = None
         current_goal_idx = None
-        k_mask = np.zeros(k_nearest, dtype=bool)
+        k_mask = np.zeros(k_nearest, dtype=bool) if k_nearest > 0 else np.zeros(0, dtype=bool)
 
         done = False
         success = False
@@ -925,143 +1064,244 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                     done = True
                     break
 
-                # fresh obs buffer for new target
-                obs_builder.reset()
-                robot_pose = env.get_robot_pose_4d()
-                target_pos = env.get_box_pos_2d(current_box_idx)
-                k_pos, k_mask = env.get_k_nearest_unplaced(current_box_idx, k_nearest)
-                img = _get_img(render_env) if render_env is not None else None
-                obs_builder.append_to_buffer(robot_pose, target_pos, k_pos, img)
+                # fresh obs buffer for new target (skipped for compdiffuser - no obs_builder)
+                if obs_builder is not None:
+                    obs_builder.reset()
+                    robot_pose = env.get_robot_pose_4d()
+                    target_pos = env.get_box_pos_2d(current_box_idx)
+                    k_pos, k_mask = env.get_k_nearest_unplaced(current_box_idx, k_nearest)
+                    obs_builder.append_to_buffer(robot_pose, target_pos, k_pos,
+                                                 rgb_image=_capture_rgb())
 
             plan_step += 1
 
-            # set skill based on robot-to-box distance
+            # current skill -> drives both compdiffuser HUD and obs_builder conditioning
             target_pos = env.get_box_pos_2d(current_box_idx)
-            _, k_mask = env.get_k_nearest_unplaced(current_box_idx, k_nearest)
             dist_to_box = env.dist_robot_to_box(current_box_idx)
 
-            # Two thresholds:
+            # two thresholds:
             #   - skill_switch_threshold = enter PushBoxToGoal (avoids the
             #     "afraid to make contact" failure mode at the pre-push pose since NavigateTo
-            #     demos terminate without contact)
+            #     demos terminate w/o contact)
             #   - disengage_radius = hysteresis to stay in push once entered
             contact_check = env._in_contact_w_robot(env.box_bodies[current_box_idx])
             if contact_check or dist_to_box < env.skill_switch_threshold:
-                skill_token = 1
-            elif env.current_skill == "PushBoxToGoal" and dist_to_box < env.disengage_radius:
                 skill_token = 1  # PushBoxToGoal
+            elif env.current_skill == "PushBoxToGoal" and dist_to_box < env.disengage_radius:
+                skill_token = 1
             else:
                 skill_token = 0  # NavigateTo
-
-            # ! IMP: new model expects goal_pose = upcoming PUSH goal during both skills
-            # matches the next_push_goal data fix 
+            env.current_skill = "PushBoxToGoal" if skill_token == 1 else "NavigateTo"
             goal = np.array(env.goal_positions[current_goal_idx], dtype=np.float32)
-            if skill_token == 1:
-                env.current_skill = "PushBoxToGoal"
-            else:
-                env.current_skill = "NavigateTo"
-
-            # build obs
-            
-            placed_shapes = [env.box_shapes[i] for i in env.placed_boxes]
-            unplaced_shapes = [env.box_shapes[i] for i in range(len(env.box_shapes))
-                               if i not in env.placed_boxes and i != current_box_idx]
-            obs = obs_builder.build(
-                space=env.space,
-                robot_body=env._robot,
-                placed_box_shapes=placed_shapes,
-                unplaced_box_shapes=unplaced_shapes,
-                goal_pos=goal,
-                skill_token_int=skill_token,
-                wall_collision_type=COL_WALL,
-                target_box_shape=env.box_shapes[current_box_idx],
-                box_mask=k_mask,
-                device=device,
-            )
-
-            # robot_history / target_history / movable_positions are in the obs-step robot frame
-            # goal_pose / target_pose / robot_pose stay in world frame
-            norm = policy.normalizer.normalize({
-                'robot_traj': obs['robot_history'],
-                'target_traj': obs['target_history'],
-                'movable_positions': obs['movable_positions'],
-            })
-
-            # When debug_plot_no_guidance is on with apply_guidance, seed both
-            # the guided and no-guidance samples from the same per-plan RNG so
-            # the only difference between the two paths is guidance itself.
-            # Pattern mirrors single_box_test.py.
-            do_compare_sample = bool(debug_plot_no_guidance and apply_guidance)
-            cmp_seed = ep * 100000 + plan_step
-            gen_main = (torch.Generator(device=device).manual_seed(cmp_seed)
-                        if do_compare_sample else None)
-
-            # object future only used in guidance
-            robot_future, _ = policy.sample_future_poses(
-                robot_history_norm=norm['robot_traj'],
-                target_history_norm=norm['target_traj'],
-                target_pose=obs['target_pose'],
-                goal_pose=obs['goal_pose'],
-                robot_pose=obs['robot_pose'],
-                movable_positions=norm['movable_positions'],
-                static_map=obs['static_map'],
-                movable_map=obs['movable_map'],
-                box_mask=obs['box_mask'],
-                skill_token=obs['skill_token'],
-                # apply_guidance=(skill_token == 1),
-                apply_guidance=apply_guidance,
-                generator=gen_main,
-                image=obs['image'], # TODO: add image
-            )
-
-            # unnorm traj -> still in obs-step robot frame so rotate xy back to world
-            robot_future_unnorm = policy.normalizer.unnormalize(
-                {'robot_traj': robot_future}
-            )['robot_traj']  # (1, Tp, 4) robot frame
 
             robot_current = env.get_robot_pose_4d()
-            anchor_xy = obs['robot_pose'][0, :2]
-            anchor_theta = obs['robot_pose'][0, 2]
-            # ! IMP: convert full 4D pose (xy + sin/cos heading) back to world frame.
-            robot_future_world = CausalTrajDecoder.from_robot_frame_4d(
-                robot_future_unnorm, anchor_xy, anchor_theta)  # (1, Tp, 4) world frame
-            future_np = robot_future_world[0].detach().cpu().numpy()
-            path, move_signs = controller.convert_waypoints(robot_current, future_np)
-            env.planned_path = path
 
-            # Debug: also sample a no-guidance trajectory for visual reference only.
-            # Not executed; just drawn alongside the executed (guided) path.
-            # Re-seed a fresh Generator with the same cmp_seed so guided and
-            # no-guidance samples start from identical initial noise.
-            if do_compare_sample:
-                gen_ng = torch.Generator(device=device).manual_seed(cmp_seed)
-                robot_future_ng, _ = policy.sample_future_poses(
-                    robot_history_norm=norm['robot_traj'],
-                    target_history_norm=norm['target_traj'],
-                    target_pose=obs['target_pose'],
-                    goal_pose=obs['goal_pose'],
-                    robot_pose=obs['robot_pose'],
-                    movable_positions=norm['movable_positions'],
-                    static_map=obs['static_map'],
-                    movable_map=obs['movable_map'],
-                    box_mask=obs['box_mask'],
-                    skill_token=obs['skill_token'],
-                    apply_guidance=False,
-                    generator=gen_ng,
+            if model_type == "compdiffuser":
+                # 6D state per frame: [robot_x, robot_y, sin theta, cos theta, box_x, box_y]
+                box_2d = env.get_box_pos_2d(current_box_idx)
+                q_s = np.concatenate([robot_current, box_2d]).astype(np.float32)
+                q_s_t = torch.from_numpy(q_s).to(device)
+
+                def _build_q_g(push_unit_np):
+                    """
+                    6D end state: box at goal, robot disengage_radius behind goal in push dir.
+                    Heading aligned w/ push (robot reverses straight back during disengage).
+                    """
+                    robot_end_xy = goal - push_unit_np * env.disengage_radius
+                    heading_g = math.atan2(float(push_unit_np[1]), float(push_unit_np[0]))
+                    return np.array([
+                        robot_end_xy[0], robot_end_xy[1],
+                        math.sin(heading_g), math.cos(heading_g),
+                        goal[0], goal[1],
+                    ], dtype=np.float32)
+
+                def _push_dir_from_tau(tau):
+                    """
+                    Read the model's actual push direction from a sampled tau.
+                    Looks at box velocity in the last `lookback` frames before the box
+                    first enters the goal zone (or the end of the trajectory).
+
+                    returns: unit vec, or None if box never moves (caller falls back)
+                    """
+                    box_xy = tau[:, 4:6].detach().cpu().numpy()
+                    d_to_goal = np.linalg.norm(box_xy - goal[None, :], axis=1)
+                    in_zone = d_to_goal < (env.goal_tolerance + 0.05)
+                    arrival = int(np.argmax(in_zone)) if in_zone.any() else len(box_xy) - 1
+                    lookback = min(8, max(1, arrival))
+                    push_vec = box_xy[arrival] - box_xy[arrival - lookback]
+                    n = float(np.linalg.norm(push_vec))
+                    return (push_vec / n).astype(np.float32) if n > 1e-3 else None
+
+                # initial straight-line heuristic
+                push_dir = goal - box_2d
+                push_dist = float(np.linalg.norm(push_dir))
+                if push_dist > 1e-6:
+                    push_unit = push_dir / push_dist
+                else:
+                    # box already at goal -> fall back to current robot heading
+                    push_unit = np.array([robot_current[3], robot_current[2]], dtype=np.float32)
+
+                # ! cheap probe to read off the model's preferred push direction
+                # then real plan w/ corrected q_g. in obstacle-free space goal - box
+                # is right but w/ obstacles the model may push the box around them
+                # and approach the goal from a different angle
+                if probe_b_s > 0 and push_dist > 1e-6:
+                    q_g_probe = _build_q_g(push_unit)
+                    tau_probe, _, _ = policy.sample_future_poses(
+                        q_s=q_s_t,
+                        q_g=torch.from_numpy(q_g_probe).to(device),
+                        n_comp=n_comp, b_s=probe_b_s, top_n=1,
+                        cfg_scale=cfg_scale,
+                    )
+                    refined = _push_dir_from_tau(tau_probe)
+                    if refined is not None:
+                        push_unit = refined
+
+                q_g = _build_q_g(push_unit)
+                tau_comp, _, _ = policy.sample_future_poses(
+                    q_s=q_s_t,
+                    q_g=torch.from_numpy(q_g).to(device),
+                    n_comp=n_comp, b_s=b_s, top_n=top_n,
+                    cfg_scale=cfg_scale,
                 )
-                robot_future_ng_unnorm = policy.normalizer.unnormalize(
-                    {'robot_traj': robot_future_ng}
-                )['robot_traj']
-                robot_future_ng_world = CausalTrajDecoder.from_robot_frame_4d(
-                    robot_future_ng_unnorm, anchor_xy, anchor_theta)
-                future_ng_np = robot_future_ng_world[0].detach().cpu().numpy()
-                ref_path, _ = controller.convert_waypoints(robot_current, future_ng_np)
-                env.debug_no_guidance_path = ref_path
-            else:
+                # tau_comp: (L_comp, 6) WORLD frame, already un-normalized
+                # only robot dims feed the controller -> box predictions dropped from execution
+                future_np = tau_comp[:, :policy.robot_dim].detach().cpu().numpy()  # (L_comp, 4)
                 env.debug_no_guidance_path = None
+            else:
+                _, k_mask = env.get_k_nearest_unplaced(current_box_idx, k_nearest)
+
+                # build obs
+                placed_shapes = [env.box_shapes[i] for i in env.placed_boxes]
+                unplaced_shapes = [env.box_shapes[i] for i in range(len(env.box_shapes))
+                                   if i not in env.placed_boxes and i != current_box_idx]
+                obs = obs_builder.build(
+                    space=env.space,
+                    robot_body=env._robot,
+                    placed_box_shapes=placed_shapes,
+                    unplaced_box_shapes=unplaced_shapes,
+                    goal_pos=goal,
+                    skill_token_int=skill_token,
+                    wall_collision_type=COL_WALL,
+                    target_box_shape=env.box_shapes[current_box_idx],
+                    box_mask=k_mask,
+                    device=device,
+                )
+
+                # robot_history / target_history / movable_positions are in the obs-step robot frame
+                # goal_pose / target_pose / robot_pose stay in world frame
+                norm = policy.normalizer.normalize({
+                    'robot_traj': obs['robot_history'],
+                    'target_traj': obs['target_history'],
+                    'movable_positions': obs['movable_positions'],
+                })
+
+                # When debug_plot_no_guidance is on with apply_guidance, seed both
+                # the guided and no-guidance samples from the same per-plan RNG so
+                # the only difference between the two paths is guidance itself.
+                # DP has no guidance, so the compare sample is disabled for it.
+                do_compare_sample = bool(debug_plot_no_guidance and apply_guidance) and not is_dp
+                cmp_seed = ep * 100000 + plan_step
+                gen_main = (torch.Generator(device=device).manual_seed(cmp_seed)
+                            if do_compare_sample else None)
+
+                if model_type == "interleave":
+                    robot_future, _ = policy.sample_future_poses(
+                        robot_history_norm=norm['robot_traj'],
+                        target_history_norm=norm['target_traj'],
+                        target_pose=obs['target_pose'],
+                        goal_pose=obs['goal_pose'],
+                        robot_pose=obs['robot_pose'],
+                        movable_positions=norm['movable_positions'],
+                        static_map=obs['static_map'],
+                        movable_map=obs['movable_map'],
+                        box_mask=obs['box_mask'],
+                        skill_token=obs['skill_token'],
+                        apply_guidance=apply_guidance,
+                        guidance_method=guidance_method,
+                        generator=gen_main,
+                    )
+                elif is_dp:
+                    robot_future, _ = policy.sample_future_poses(
+                        robot_history_norm=norm['robot_traj'],
+                        target_history_norm=norm['target_traj'],
+                        target_pose=obs['target_pose'],
+                        goal_pose=obs['goal_pose'],
+                        robot_pose=obs['robot_pose'],
+                        movable_positions=norm['movable_positions'],
+                        static_map=obs['static_map'],
+                        movable_map=obs['movable_map'],
+                        box_mask=obs['box_mask'],
+                        skill_token=obs['skill_token'],
+                        image=obs['image'],
+                        apply_guidance=apply_guidance,
+                        generator=gen_main,
+                    )
+                else:
+                    robot_future, _ = policy.sample_future_poses(
+                        robot_history_norm=norm['robot_traj'],
+                        target_history_norm=norm['target_traj'],
+                        target_pose=obs['target_pose'],
+                        goal_pose=obs['goal_pose'],
+                        robot_pose=obs['robot_pose'],
+                        movable_positions=norm['movable_positions'],
+                        static_map=obs['static_map'],
+                        movable_map=obs['movable_map'],
+                        box_mask=obs['box_mask'],
+                        skill_token=obs['skill_token'],
+                        apply_guidance=apply_guidance,
+                        generator=gen_main,
+                    )
+
+                # unnormalize traj -> DP is trained world-frame so output is already world
+                # interleave / sequential are robot-frame so rotate back to world
+                robot_future_unnorm = policy.normalizer.unnormalize(
+                    {'robot_traj': robot_future}
+                )['robot_traj']  # (1, Tp, 4)
+                if is_dp:
+                    # DP denoises the full horizon -> receding-horizon deployment executes
+                    # action_pred[To-1 : To-1+Ta] -> drop the past-aligned slots and
+                    # the trailing prediction beyond n_action_steps
+                    start = policy.n_obs_steps - 1
+                    end = start + policy.n_action_steps
+                    future_np = robot_future_unnorm[0, start:end].detach().cpu().numpy()
+                else:
+                    anchor_xy = obs['robot_pose'][0, :2]
+                    anchor_theta = obs['robot_pose'][0, 2]
+                    robot_future_world = CausalTrajDecoder.from_robot_frame_4d(
+                        robot_future_unnorm, anchor_xy, anchor_theta)
+                    future_np = robot_future_world[0].detach().cpu().numpy()
+
+                # debug-only no-guidance reference (not executed)
+                if do_compare_sample:
+                    gen_ng = torch.Generator(device=device).manual_seed(cmp_seed)
+                    robot_future_ng, _ = policy.sample_future_poses(
+                        robot_history_norm=norm['robot_traj'],
+                        target_history_norm=norm['target_traj'],
+                        target_pose=obs['target_pose'],
+                        goal_pose=obs['goal_pose'],
+                        robot_pose=obs['robot_pose'],
+                        movable_positions=norm['movable_positions'],
+                        static_map=obs['static_map'],
+                        movable_map=obs['movable_map'],
+                        box_mask=obs['box_mask'],
+                        skill_token=obs['skill_token'],
+                        apply_guidance=False,
+                        generator=gen_ng,
+                    )
+                    robot_future_ng_unnorm = policy.normalizer.unnormalize(
+                        {'robot_traj': robot_future_ng}
+                    )['robot_traj']
+                    robot_future_ng_world = CausalTrajDecoder.from_robot_frame_4d(
+                        robot_future_ng_unnorm, anchor_xy, anchor_theta)
+                    future_ng_np = robot_future_ng_world[0].detach().cpu().numpy()
+                    ref_path, _ = controller.convert_waypoints(robot_current, future_ng_np)
+                    env.debug_no_guidance_path = ref_path
+                else:
+                    env.debug_no_guidance_path = None
 
             # execute full predicted traj
-            # controller indexes the planned reference by elapsed plan time so advance t_elapsed once per render
+            # controller indexes the planned reference by elapsed plan time -> advance t_elapsed once per render
             # reset to 0 at each replan
             t_elapsed = 0.0
             ctrl_dt = 1.0 / env.render_fps
@@ -1069,58 +1309,115 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
             # don't carry over from the last plan's tail and yank the controller
             controller.reset()
 
-            for wp_idx in range(Tp):
-                # ! may need to tune this, only giving frames_per_segment to reach waypoint
-                # which should be fine since this is the same as training
-                for _ in range(frames_per_segment):
-                    robot_pose_4d = env.get_robot_pose_4d()
-                    fwd, ang, dist = controller.compute_control(
-                        robot_pose_4d, env.planned_path, t_elapsed, move_signs, dt=ctrl_dt)
+            if model_type == "compdiffuser":
+                # heading predictions dropped -> pure-pursuit on XY-only path
+                # smoother than per-waypoint P-control on the curvy paths the
+                # composed-chunk planner produces (no cosine-gate stalling at each bend)
+                # prepend robot's current xy so the path starts at the actual robot
+                # pose if it has drifted from future_np[0]
+                path_xy = np.concatenate([
+                    robot_current[None, :2].astype(np.float32),
+                    future_np[:, :2].astype(np.float32),
+                ], axis=0)
+                env.planned_path = path_xy
 
-                    env.step((fwd, ang))
-                    t_elapsed += ctrl_dt
+                # lookahead ~ 1-2 robot widths -> tune if cornering looks wrong
+                L_d = 0.08
+                # cap segments so an episode can't hang on a path the robot
+                # can't physically follow. +5 over predicted length
+                max_segments = len(future_np) + 5
 
-                    if render_on:
-                        env.render()
-                        clock.tick(env.render_fps)
+                for _ in range(max_segments):
+                    seg_arrived = False
+                    for _ in range(frames_per_segment):
+                        robot_pose_4d = env.get_robot_pose_4d()
+                        fwd, ang, dist = controller.compute_control_pure_pursuit(
+                            robot_pose_4d, path_xy, lookahead_dist=L_d, dt=ctrl_dt)
 
-                    # if dist < controller.arrival_thresh:
-                    #     break
+                        env.step((fwd, ang))
 
-                    # if env.replan_now:
-                    #     break
+                        if render_on:
+                            env.render()
+                            clock.tick(env.render_fps)
 
-                # # placement happened mid-segment -> bail out of wp loop -> replan
-                # # avoids robot following the now-stale plan and disturbing the placed box
-                # if env.replan_now:
-                #     print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
-                #           f"  ({len(env.placed_boxes)}/{env.n_goals})")
-                #     if len(env.placed_boxes) == env.n_goals:
-                #         success = True
-                #         done = True
-                #     break
+                        if dist < controller.arrival_thresh:
+                            seg_arrived = True
+                            break
 
-                # push obs after each segment
-                robot_pose = env.get_robot_pose_4d()
-                target_pos = env.get_box_pos_2d(current_box_idx)
-                k_pos, k_mask = env.get_k_nearest_unplaced(current_box_idx, k_nearest)
-                img = _get_img(render_env) if render_env is not None else None
-                obs_builder.append_to_buffer(robot_pose, target_pos, k_pos, img)
+                    # check placement
+                    if env.check_box_at_goal(current_box_idx, current_goal_idx):
+                        env.mark_box_placed(current_box_idx, current_goal_idx)
+                        print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
+                              f"  ({len(env.placed_boxes)}/{env.n_goals})")
+                        if len(env.placed_boxes) == env.n_goals:
+                            success = True
+                            done = True
+                            break
 
-                # check placement
-                if env.check_box_at_goal(current_box_idx, current_goal_idx):
-                    env.mark_box_placed(current_box_idx, current_goal_idx)
-                    print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
-                          f"  ({len(env.placed_boxes)}/{env.n_goals})")
-                    if len(env.placed_boxes) == env.n_goals:
-                        success = True
+                    if env.episode_discard:
+                        print(f"  !!! Placed box disturbed, episode discarded")
                         done = True
                         break
 
-                if env.episode_discard:
-                    print(f"  !!! Placed box disturbed, episode discarded")
-                    done = True
-                    break
+                    if seg_arrived:
+                        break
+            else:
+                path, move_signs = controller.convert_waypoints(robot_current, future_np)
+                env.planned_path = path
+
+                for wp_idx in range(len(future_np)):
+                    # ! may need to tune this, only giving frames_per_segment to reach waypoint
+                    # which should be fine since this is the same as training
+                    for _ in range(frames_per_segment):
+                        robot_pose_4d = env.get_robot_pose_4d()
+                        fwd, ang, dist = controller.compute_control(
+                            robot_pose_4d, env.planned_path, t_elapsed, move_signs, dt=ctrl_dt)
+
+                        env.step((fwd, ang))
+                        t_elapsed += ctrl_dt
+
+                        if render_on:
+                            env.render()
+                            clock.tick(env.render_fps)
+
+                        # if dist < controller.arrival_thresh:
+                        #     break
+
+                        # if env.replan_now:
+                        #     break
+
+                    # # placement happened mid-segment -> bail out of wp loop -> replan
+                    # # avoids robot following the now-stale plan and disturbing the placed box
+                    # if env.replan_now:
+                    #     print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
+                    #           f"  ({len(env.placed_boxes)}/{env.n_goals})")
+                    #     if len(env.placed_boxes) == env.n_goals:
+                    #         success = True
+                    #         done = True
+                    #     break
+
+                    # push obs after each segment (skipped for compdiffuser -> no obs_builder)
+                    if obs_builder is not None:
+                        robot_pose = env.get_robot_pose_4d()
+                        target_pos = env.get_box_pos_2d(current_box_idx)
+                        k_pos, k_mask = env.get_k_nearest_unplaced(current_box_idx, k_nearest)
+                        obs_builder.append_to_buffer(robot_pose, target_pos, k_pos,
+                                                     rgb_image=_capture_rgb())
+
+                    # check placement
+                    if env.check_box_at_goal(current_box_idx, current_goal_idx):
+                        env.mark_box_placed(current_box_idx, current_goal_idx)
+                        print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
+                              f"  ({len(env.placed_boxes)}/{env.n_goals})")
+                        if len(env.placed_boxes) == env.n_goals:
+                            success = True
+                            done = True
+                            break
+
+                    if env.episode_discard:
+                        print(f"  !!! Placed box disturbed, episode discarded")
+                        done = True
+                        break
 
         if success:
             successes += 1
@@ -1141,21 +1438,207 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     return results
 
 
+def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, seed,
+                  assignment_strategy, base_cfg_path, sam_cfg_path):
+    """
+    SAM-policy evaluation loop. Each plan-step:
+      1. compute next (box, goal) via env.compute_next_assignment()
+      2. build the 4-channel local-map obs via SAMTestAdapter
+      3. DQN argmax -> pixel idx -> world waypoint (or 'stay' for idx 0)
+      4. drive to waypoint via SAMPositionController, calling env.step() per render frame
+
+    Placement / replan bookkeeping is handled by env.step()'s auto-check
+    (mark_box_placed sets env.replan_now -> driver bails out).
+    """
+    from baselines.SAMPolicy.policy import DenseActionSpacePolicy
+    from baselines.SAMPolicy.test_adapter import SAMTestAdapter
+
+    if sam_cfg_path is None:
+        sam_cfg_path = os.path.join(
+            os.path.dirname(__file__),
+            "../envs_training/training_SAM_policy/config.yaml",
+        )
+    with open(sam_cfg_path, "r") as f:
+        sam_cfg = yaml.safe_load(f)
+
+    env = env_cls(
+        base_cfg_path=base_cfg_path,
+        goal_tolerance=goal_tolerance,
+        render_on=render_on,
+        assignment_strategy=assignment_strategy,
+    )
+    env.reset(seed=seed)  # need env state before adapter geometry init -> adapter pulls box layout from env
+
+    adapter = SAMTestAdapter(env, sam_cfg)
+
+    policy = DenseActionSpacePolicy(
+        n_actions=adapter.n_actions,
+        num_input_channels=adapter.num_channels,
+        final_exploration=0.0,
+        train=False,
+    )
+    ckpt = torch.load(ckpt_path, map_location=policy.device)
+    policy.policy_net.load_state_dict(ckpt["state_dict"])
+    policy.policy_net.eval()
+
+    n_params = sum(p.numel() for p in policy.policy_net.parameters())
+    print(f"SAM model params: {n_params:,}  |  ckpt: {ckpt_path}")
+    print(f"SAM: local_map={adapter.local_map_pixel_width}px / "
+          f"{adapter.local_map_width:.2f}m, t_max_per_action={adapter.t_max_per_action}")
+
+    # OLD: shared the test cfg's max_plan_steps (tuned for diffusion replans
+    # at ~16 frames each). SAM emits many short pixel-action drives per box,
+    # so use sam.episode_t_max from the SAM cfg instead -> matches the training
+    # episode length budget.
+    # max_plan_steps = env.max_plan_steps
+    max_plan_steps = int(sam_cfg.get("sam", {}).get("episode_t_max", 1000))
+    print(f"SAM: episode cap = {max_plan_steps} dense actions "
+          f"(sam.episode_t_max; env.max_plan_steps={env.max_plan_steps} ignored)")
+    clock = pygame.time.Clock() if render_on else None
+
+    successes = 0
+    results = []
+
+    for ep in range(n_episodes):
+        env.reset(seed=seed + ep)
+        adapter.reset()
+
+        current_box_idx = None
+        current_goal_idx = None
+        done = False
+        success = False
+        plan_step = 0
+
+        while plan_step < max_plan_steps and not done:
+            env.replan_now = False
+
+            # pick next box/goal
+            if current_box_idx is None or current_box_idx in env.placed_boxes:
+                current_box_idx, current_goal_idx = env.compute_next_assignment()
+                env.current_box_idx = current_box_idx
+                env.current_goal_idx = current_goal_idx
+                if current_box_idx is None:
+                    success = True
+                    done = True
+                    break
+
+            plan_step += 1
+
+            # skill label (HUD only) -> same heuristic as the diffusion branch above
+            dist_to_box = env.dist_robot_to_box(current_box_idx)
+            contact_check = env._in_contact_w_robot(env.box_bodies[current_box_idx])
+            if contact_check or dist_to_box < env.skill_switch_threshold:
+                env.current_skill = "PushBoxToGoal"
+            elif env.current_skill == "PushBoxToGoal" and dist_to_box < env.disengage_radius:
+                env.current_skill = "PushBoxToGoal"
+            else:
+                env.current_skill = "NavigateTo"
+
+            # SAM action: build obs -> argmax -> SPFA-routed path via SAMPositionController
+            obs = adapter.build_obs()
+            action_idx, _ = policy.step(obs, exploration_eps=0.0)
+
+            if action_idx == 0:
+                # 'stay' -> just advance one render frame
+                env.step((0.0, 0.0))
+                if render_on:
+                    env.render()
+                    clock.tick(env.render_fps)
+            else:
+                # OLD: direct pixel-to-world decode + single-waypoint turn-then-drive.
+                # Replaced by SAMPositionController which routes the pixel target
+                # through c-space (SPFA) so the path avoids placed boxes + static
+                # obstacles automatically.
+                # target_xy = adapter.action_idx_to_world(action_idx)
+                # env.planned_path = np.array(
+                #     [[env._robot.position.x, env._robot.position.y], list(target_xy)],
+                #     dtype=np.float32,
+                # )
+                # adapter.drive_to_waypoint(
+                #     target_xy,
+                #     render_fn=(env.render if render_on else None),
+                #     clock=clock,
+                #     render_fps=env.render_fps,
+                # )
+                path, move_sign = adapter.decode_action(action_idx)
+                env.planned_path = np.asarray(path[:, :2], dtype=np.float32)
+                adapter.drive_path(
+                    path, move_sign,
+                    render_fn=(env.render if render_on else None),
+                    clock=clock,
+                    render_fps=env.render_fps,
+                )
+
+            # placement is auto-marked inside env.step() (via check_box_at_goal)
+            # -> just check env state here for completion / discard
+            if current_box_idx in env.placed_boxes:
+                print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
+                      f"  ({len(env.placed_boxes)}/{env.n_goals})")
+                if len(env.placed_boxes) == env.n_goals:
+                    success = True
+                    done = True
+
+            if env.episode_discard:
+                print(f"  !!! Placed box disturbed, episode discarded")
+                done = True
+
+        if success:
+            successes += 1
+            results.append(1)
+            print(f"  Episode {ep + 1}/{n_episodes}: SUCCESS (plan steps: {plan_step})")
+        else:
+            results.append(0)
+            reason = "discard" if env.episode_discard else "timeout"
+            print(f"  Episode {ep + 1}/{n_episodes}: FAIL ({reason})")
+
+    print(f"\n{'='*50}")
+    print(f"  Env: {env_cls.ENV_LABEL}  |  Model: sam  |  Assignment: {assignment_strategy}")
+    print(f"  Tolerance: {env.goal_tolerance:.4f}m")
+    print(f"  Success: {successes}/{n_episodes} ({100 * successes / max(n_episodes, 1):.1f}%)")
+    print(f"{'='*50}")
+
+    env.close()
+    return results
+
+
 def make_eval_parser(description="Multi-box push test"):
     parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("--model_type", type=str, choices=["interleave", "sequential", "Diffusion Policy"], required=True)
+    parser.add_argument("--model_type", type=str,
+                        choices=["interleave", "sequential", "compdiffuser", "sam", "Diffusion Policy"],
+                        required=True)
     parser.add_argument("--ckpt_path", type=str, required=True)
     parser.add_argument("--n_episodes", type=int, default=10)
     parser.add_argument("--render", action="store_true", help="Show pygame rendering")
-    parser.add_argument("--apply_guidance", action="store_true", default=False, help="applies guidance based sampling")
+    parser.add_argument("--apply_guidance", action="store_true", default=False, help="applies guidance based sampling (interleave/sequential only)")
+    parser.add_argument("--guidance_method", type=str, choices=["dps", "mpgd"], default=None,
+                        help="Guidance method for interleave model when --apply_guidance is on. "
+                             "Default: use eval_cfg.guidance_method.")
+    # compdiffuser-only sampling args
+    # OLD: --K_chunks (renamed n_comp), --T_per_chunk (dropped: chunk len fixed at t_max).
+    parser.add_argument("--n_comp", type=int, default=None,
+                        help="compdiffuser: # of chunks to compose. defaults to policy.K. "
+                             "total length = n_comp * t_max - (n_comp - 1) * h_o.")
+    parser.add_argument("--b_s", type=int, default=40,
+                        help="compdiffuser: # of joint candidate trajectories sampled in parallel.")
+    parser.add_argument("--top_n", type=int, default=5,
+                        help="compdiffuser: # of best-by-seam-distance candidates to keep + blend.")
+    parser.add_argument("--probe_b_s", type=int, default=4,
+                        help="compdiffuser: # of candidates for the cheap probe used to refine "
+                             "the q_g push direction. 0 = disable probe (use straight-line heuristic).")
+    parser.add_argument("--cfg_scale", type=float, default=2.0,
+                        help="compdiffuser: CFG guidance weight (reference uses 2.0).")
     parser.add_argument("--goal_tolerance", type=float, default=None,
                         help="Override goal tolerance in meters (default: use config)")
     parser.add_argument("--trained_ddp", action="store_true", default=True)
-    parser.add_argument("--assignment", type=str, choices=["greedy", "gtsp"], default="greedy",
+    parser.add_argument("--assignment", type=str, choices=["greedy", "tsp"], default="greedy",
                         help="Box-to-goal assignment strategy (default: greedy)")
     parser.add_argument("--debug_plot_no_guidance", action="store_true", default=False,
                         help="When --apply_guidance is on, also sample (but don't execute) "
                              "a no-guidance trajectory and render it for reference")
+    # sam-only
+    parser.add_argument("--sam_cfg_path", type=str, default=None,
+                        help="sam: path to SAM env config yaml (obs/action geometry + "
+                             "controller params). Defaults to envs_training/training_SAM_policy/config.yaml.")
     parser.add_argument("--seed", type=int, default=42)
     return parser
 
@@ -1163,6 +1646,12 @@ def make_eval_parser(description="Multi-box push test"):
 def run_from_args(env_cls):
     parser = make_eval_parser(f"{env_cls.ENV_LABEL} multi-box push test")
     args = parser.parse_args()
+
+    if args.apply_guidance and args.guidance_method is None and args.model_type == "interleave":
+        raise ValueError(
+            "--apply_guidance is set but --guidance_method was not provided. "
+            "Pass --guidance_method dps or --guidance_method mpgd."
+        )
 
     evaluate(
         env_cls=env_cls,
@@ -1176,4 +1665,11 @@ def run_from_args(env_cls):
         seed=args.seed,
         assignment_strategy=args.assignment,
         debug_plot_no_guidance=args.debug_plot_no_guidance,
+        n_comp=args.n_comp,
+        b_s=args.b_s,
+        top_n=args.top_n,
+        probe_b_s=args.probe_b_s,
+        cfg_scale=args.cfg_scale,
+        guidance_method=args.guidance_method,
+        sam_cfg_path=args.sam_cfg_path,
     )

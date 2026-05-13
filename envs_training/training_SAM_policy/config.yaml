@@ -39,17 +39,17 @@ box:
 
 # Goal slot config
 goal:
-  tolerance: 0.12  # ! starting tolerance at the beginning of training, decays per curriculum below
+  tolerance: 0.042  # ! starting tolerance at the beginning of training, decays per curriculum below
   tolerance_final: 0.01  # ! tightest tolerance reached at end of curriculum (matches eval tightest)
-  curriculum_episodes: 70  # episodes over which tolerance linearly decays from start to final
+  curriculum_episodes: 200  # episodes over which tolerance linearly decays from start to final
   min_count: 6
   max_count: 10
 
-# Central static obstacle (25% of episodes)
-# ! not used for now -> placed boxes become obstacles anyway
+# Central static obstacle 
 static_obstacle:
-  probability: 0.25
-  dims: [0.20, 0.20]
+  probability: 0.20  # percent eps w/ it
+  dims: [0.20, 0.50]     # width x height in meters
+
 
 # Pymunk physics
 sim:
@@ -86,13 +86,23 @@ teleop:
   angular_speed: 2.5  # rad/s
 
 sam:
-  # action execution (P-controller toward decoded waypoint)
-  t_max_per_action: 50  # max render frames per dense action
-  episode_t_max: 2000  # max dense actions per episode before truncation
-  waypoint_reached_tol: 0.05  # m
+  # action execution
+  # NOTE: SAM now decodes each pixel action into an SPFA-routed path via
+  # SAMPositionController and follows the path one waypoint at a time
+  # (benchnpin-style execute_robot_path). t_max_per_action is a safety cap
+  # only (benchnpin has none) -- bumped from 50 to 200 since each action now
+  # drives a multi-waypoint path rather than a single XY target.
+  t_max_per_action: 200  # max render frames per dense action (safety cap)
+  episode_t_max: 1000  # max dense actions per episode before truncation
+  waypoint_reached_tol: 0.05  # m (legacy single-waypoint exit tol; kept for compat)
   heading_align_tol_deg: 20.0  # robot drives forward only when heading is within this band
   angular_p_gain: 2.0
   linear_p_gain: 1.3
+  # waypoint follower (benchnpin-style execute_robot_path). Advance to next
+  # waypoint when robot is within both these tolerances. Scaled for our
+  # 2.77x1.55m arena (benchnpin uses 0.6m / 10deg on a ~16m arena).
+  waypoint_moving_threshold: 0.05  # m
+  waypoint_turning_threshold_deg: 10.0
 
   # ministep scaling for n-step discount (gamma^ministeps)
   # benchpush uses 2.5m on a much larger arena; ours is 2.77x1.55m so 0.1m matches.
@@ -109,8 +119,25 @@ sam:
   pushing_reward_multiplier: 1.0
   pbrs_gamma: 0.99  # ! must equal train.gamma below
 
-  # penalty for hitting wall 
+  # penalty for hitting wall
   boundary_penalty: 0.25
+
+
+# JSRL roll-in: TSP-based guide policy bootstraps DQN training.
+# Each episode samples h ~ Uniform(0, h_max_curr); guide drives steps [0, h),
+# DQN drives steps [h, episode_t_max). h_max_curr decays linearly from
+# episode_t_max during warmup -> 0 over h_decay_timesteps.
+#
+# Two buffers: guide-driven transitions go to expert_buffer (FIFO but separate
+# from online experience), DQN-driven go to the online replay buffer. Each
+# gradient update samples expert_batch_frac of the batch from expert and the
+# rest from online. Prevents catastrophic forgetting of guide demonstrations
+# once the guide phase ends.
+jsrl:
+  enabled: true
+  h_decay_timesteps: 75000
+  expert_buffer_size: 50000   # holds all guide transitions across the run
+  expert_batch_frac: 0.5      # half of each gradient batch comes from expert
 
 
 # DQN training hyperparameters

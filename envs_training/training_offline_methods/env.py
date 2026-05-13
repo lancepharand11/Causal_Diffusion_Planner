@@ -148,6 +148,10 @@ class BoxPushTrainingEnv(BaseEnv):
         self.current_goal_idx = None
         self.current_skill = None
         self.disengage_radius = self.cfg["skills"]["disengage_radius"]
+        # boxes the (external) controller declared unreachable. _tsp_next_assignment
+        # treats these like placed_boxes -> skip past them. Populated via
+        # skip_current_task() and cleared on reset().
+        self._skipped_boxes = set()
 
         self._linear_cmd = 0.0
         self._angular_cmd = 0.0
@@ -486,7 +490,7 @@ class BoxPushTrainingEnv(BaseEnv):
 
         best_box, best_dist = None, float("inf")
         for i, body in enumerate(self.box_bodies):
-            if i in self.placed_boxes:
+            if i in self.placed_boxes or i in self._skipped_boxes:
                 continue
             d = np.linalg.norm(np.array(body.position) - robot_pos)
             if d < best_dist:
@@ -516,29 +520,19 @@ class BoxPushTrainingEnv(BaseEnv):
         """
         Solve the TSP once at the start of the episode and cache the ordered
         (box_idx, goal_idx) pairs. Subsequent calls just pop the next pair whose
-        box hasn't been placed yet.
+        box hasn't been placed yet. Falls back to greedy if TSP fails or returns
+        a malformed (non-alternating) tour -> e.g. when N boxes != M goals,
+        which happens when _spawn_boxes can't fit all boxes in a tight layout.
         """
         if self._tsp_tour_pairs is None:
-            from tsp_planner.planner import GTSPPlanner
+            self._tsp_tour_pairs = self._solve_tsp_tour_or_fallback()
 
-            planner = GTSPPlanner()
-            planner.snapshot(self.get_world_state(), self.attribute_dict)
-            tour = planner.solve()  # ["start", "box_a", "goal_x", ..., "end"]
-
-            body = tour[1:-1]  # strip start/end
-            pairs = []
-            for i in range(0, len(body), 2):
-                box_idx = int(body[i].split("_")[1])
-                goal_idx = int(body[i + 1].split("_")[1])
-                pairs.append((box_idx, goal_idx))
-            self._tsp_tour_pairs = pairs
-
-            print(f"  TSP tour: " + " -> ".join(
-                [f"box_{b}@goal_{g}" for b, g in pairs]
-            ))
+        if not self._tsp_tour_pairs:
+            # TSP failed earlier this episode -> stay on greedy
+            return self._greedy_next_assignment()
 
         for box_idx, goal_idx in self._tsp_tour_pairs:
-            if box_idx in self.placed_boxes:
+            if box_idx in self.placed_boxes or box_idx in self._skipped_boxes:
                 continue
             if box_idx not in self.assignments:
                 self.assignments[box_idx] = goal_idx
@@ -546,7 +540,68 @@ class BoxPushTrainingEnv(BaseEnv):
             return box_idx, goal_idx
 
         return None, None
-    
+
+    def _solve_tsp_tour_or_fallback(self):
+        """
+        Run the TSP solver and parse the alternating box->goal tour. Returns
+        a list of (box_idx, goal_idx) pairs on success, or an empty list on
+        any failure (TSP exception, malformed tour, etc.) signalling the
+        caller to fall back to greedy.
+        """
+        from tsp_planner.planner import TSPPlanner
+
+        try:
+            planner = TSPPlanner()
+            planner.snapshot(self.get_world_state(), self.attribute_dict)
+            n_boxes = len(planner.state.boxes)
+            n_goals = len(planner.state.goals)
+            if n_boxes != n_goals:
+                raise RuntimeError(
+                    f"TSP requires balanced boxes/goals; got {n_boxes} boxes "
+                    f"and {n_goals} goals (likely _spawn_boxes couldn't fit "
+                    f"all boxes in the random layout)."
+                )
+
+            tour = planner.solve()  # ["start", "box_a", "goal_x", ..., "end"]
+            body = tour[1:-1]
+            if len(body) % 2 != 0:
+                raise RuntimeError(
+                    f"TSP returned non-alternating tour of length {len(body)}: {tour}"
+                )
+
+            pairs = []
+            for i in range(0, len(body), 2):
+                a, b = body[i], body[i + 1]
+                if not (a.startswith("box_") and b.startswith("goal_")):
+                    raise RuntimeError(
+                        f"TSP tour pair ({a}, {b}) is not box->goal; tour={tour}"
+                    )
+                pairs.append((int(a.split("_")[1]), int(b.split("_")[1])))
+
+            print(f"  TSP tour: " + " -> ".join(
+                [f"box_{b}@goal_{g}" for b, g in pairs]
+            ))
+            return pairs
+        except Exception as e:
+            print(f"  [WARN] TSP failed ({type(e).__name__}: {e}); "
+                  f"falling back to greedy for the rest of this episode.")
+            return []
+
+    def skip_current_task(self):
+        """
+        Mark the current box as unreachable so the next _update_task call
+        advances past it (TSP) or excludes it from selection (greedy).
+        Called by external controllers (e.g., SAMGuidePolicy when its
+        stuck-detector fires).
+        """
+        if self.current_box_idx is not None:
+            print(f"\n  [SKIP] box_{self.current_box_idx} marked unreachable; "
+                  f"advancing assignment.")
+            self._skipped_boxes.add(self.current_box_idx)
+            self.current_box_idx = None
+            self.current_goal_idx = None
+            self.current_skill = None
+
     def _update_task(self):
         """
         Advance task assignment and print skill label to terminal
@@ -615,6 +670,10 @@ class BoxPushTrainingEnv(BaseEnv):
         self.placed_boxes.add(idx)
         self.goal_slots[gidx]["is_filled"] = True
         self.placed_box_poses[idx] = (body.position.x, body.position.y, body.angle)
+        # record the pair used at placement time so _check_placed_box_integrity can
+        # determine "is the placed box still in its goal zone?" regardless of who
+        # set the assignment (env auto-assign vs external caller like SAMGuidePolicy)
+        self.assignments[idx] = gidx
         print(f"\n  *** box_{idx} PLACED at goal_{gidx}! ***")
         print(f"  Placed: {len(self.placed_boxes)}/{len(self.goal_slots)}")
         if len(self.placed_boxes) < len(self.goal_slots):
@@ -674,6 +733,7 @@ class BoxPushTrainingEnv(BaseEnv):
         self._static_obs_bounds = None
         self._robot_hit_wall = False
         self._tsp_tour_pairs = None
+        self._skipped_boxes = set()
 
         if seed is not None:
             random.seed(seed)

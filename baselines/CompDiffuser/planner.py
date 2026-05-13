@@ -77,7 +77,7 @@ class TrainConfig:
     pin_memory: bool = True
 
     # fixed sub-chunk horizon
-    horizon: int = 16
+    horizon: int = 10
     # stride between successive sub-chunks within a segment -> defaults to horizon // 4.
     stride: Optional[int] = None
 

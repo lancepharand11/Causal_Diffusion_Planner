@@ -47,7 +47,7 @@ pip install --no-index -r trajectory_planner/requirements.txt
 # pip install --no-index --force-reinstall "setuptools<82"
 
 # transfer data to the compute node's local storage, recommended from alliance docs
-DATA_SRC="/home/lancep11/projects/aip-sl2smith/lancep11/Causal_Diffusion_Planner/data/training_episodes/combined_mark_390_418_427.zarr"
+DATA_SRC="/home/lancep11/projects/aip-sl2smith/lancep11/Causal_Diffusion_Planner/data/training_episodes/combined_final_500.zarr"
 DATA_DST="$SLURM_TMPDIR/replay.zarr"
 rsync -a "$DATA_SRC/" "$DATA_DST/"
 EOF
@@ -81,6 +81,6 @@ ls -ld "$ZARR_PATH" || { echo "Missing Zarr at $ZARR_PATH"; exit 1; }
 srun python3 -u "$TRAIN_SCRIPT" \
     --zarr_path "$ZARR_PATH" \
     --train_DDP \
-    --interleaved
+    --interleaved  # ! NOTE: this doesnt matter, both methods use the same model
 
 echo "Done"

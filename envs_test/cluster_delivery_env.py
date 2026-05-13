@@ -68,15 +68,27 @@ if __name__ == "__main__":
 
     """
      python envs_test/cluster_delivery_env.py --model_type interleave \
-                        --ckpt_path multi_box_planner_ckpts/20260505-2327_4_ddim/epoch_0100.pt \
+                        --ckpt_path multi_box_planner_ckpts/20260512-1130_4_ddim/epoch_0080.pt \
                         --apply_guidance \
                         --guidance_method dps \
+                        --assignment tsp \
                         --debug_plot_no_guidance \
                         --goal_tolerance 0.02 \
                         --trained_ddp \
                         --render \
                         --seed 8
     """
+    
+    """
+    python envs_test/cluster_delivery_env.py --model_type interleave \
+                        --ckpt_path multi_box_planner_ckpts/20260512-1130_4_ddim/epoch_0080.pt \
+                        --assignment tsp \
+                        --goal_tolerance 0.02 \
+                        --trained_ddp \
+                        --render \
+                        --seed 8
+    """
+    
     
     """
     python envs_test/cluster_delivery_env.py --model_type sequential \
@@ -106,6 +118,14 @@ if __name__ == "__main__":
                         --goal_tolerance 0.02 \
                         --trained_ddp \
                         --n_comp 2 --b_s 40 --top_n 10 --probe_b_s 4 --cfg_scale 2.0 \
+                        --render \
+                        --seed 12
+    """
+    
+    """
+    python envs_test/cluster_delivery_env.py --model_type sam \
+                        --ckpt_path baselines/SAMPolicy/checkpoint/3541011/model-sam_model250000.pt \
+                        --goal_tolerance 0.04 \
                         --render \
                         --seed 8
     """

@@ -6,10 +6,12 @@ from torchvision.models import resnet18
 from gymnasium import spaces
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 
-from robomimic.models.base_nets import MLP
-from robomimic.models.obs_nets import ObservationEncoder
-import robomimic.utils.tensor_utils as TensorUtils
-import robomimic.utils.obs_utils as ObsUtils
+import numpy as np
+
+# from robomimic.models.base_nets import MLP
+# from robomimic.models.obs_nets import ObservationEncoder
+# import robomimic.utils.tensor_utils as TensorUtils
+# import robomimic.utils.obs_utils as ObsUtils
 
 from diffusion_policy.policy_components.diffusion_components import *
 
@@ -231,46 +233,197 @@ class DenseActionSpaceDQN(nn.Module):
     
     
 ################ For diffusion policies ##########################
+class SpatialSoftmax(nn.Module):
+    """
+    Spatial Softmax Layer.
+    Based on Deep Spatial Autoencoders for Visuomotor Learning by Finn et al.
+    https://rll.berkeley.edu/dsae/dsae.pdf
+    """
+
+    def __init__(
+        self,
+        input_shape,
+        num_kp=None,
+        temperature=1.0,
+        learnable_temperature=False,
+        output_variance=False,
+        noise_std=0.0,
+    ):
+        """
+        Args:
+            input_shape (list): shape of the input feature (C, H, W)
+            num_kp (int): number of keypoints (None for not use spatialsoftmax)
+            temperature (float): temperature term for the softmax.
+            learnable_temperature (bool): whether to learn the temperature
+            output_variance (bool): treat attention as a distribution,
+            and compute second-order statistics to return
+            noise_std (float): add random spatial noise to the predicted keypoints
+        """
+        super(SpatialSoftmax, self).__init__()
+        assert len(input_shape) == 3
+        self._in_c, self._in_h, self._in_w = input_shape  # (C, H, W)
+
+        if num_kp is not None:
+            self.nets = nn.Conv2d(self._in_c, num_kp, kernel_size=1)
+            self._num_kp = num_kp
+        else:
+            self.nets = None
+            self._num_kp = self._in_c
+        self.learnable_temperature = learnable_temperature
+        self.output_variance = output_variance
+        self.noise_std = noise_std
+
+        if self.learnable_temperature:
+            # temperature will be learned
+            temperature = nn.Parameter(torch.ones(1) * temperature, requires_grad=True)
+            self.register_parameter("temperature", temperature)
+        else:
+            # temperature held constant after initialization
+            temperature = nn.Parameter(torch.ones(1) * temperature, requires_grad=False)
+            self.register_buffer("temperature", temperature)
+
+        pos_x, pos_y = np.meshgrid(
+            np.linspace(-1.0, 1.0, self._in_w), np.linspace(-1.0, 1.0, self._in_h)
+        )
+        pos_x = torch.from_numpy(pos_x.reshape(1, self._in_h * self._in_w)).float()
+        pos_y = torch.from_numpy(pos_y.reshape(1, self._in_h * self._in_w)).float()
+        self.register_buffer("pos_x", pos_x)
+        self.register_buffer("pos_y", pos_y)
+
+    def output_shape(self, input_shape):
+        """
+        Function to compute output shape from inputs to this module.
+        Args:
+            input_shape (iterable of int): shape of input. Does not include batch.
+                Some modules may not need this argument, if their output does not depend
+                on the size of the input, or if they assume fixed size input.
+        Returns:
+            out_shape ([int]): list of integers corresponding to output shape
+        """
+        assert len(input_shape) == 3
+        assert input_shape[0] == self._in_c
+        return [self._num_kp, 2]
+
+    def forward(self, feature):
+        """
+        Forward pass through spatial softmax layer. For each keypoint, a 2D spatial
+        probability distribution is created using a softmax, where the support is the
+        pixel locations. This distribution is used to compute the expected value of
+        the pixel location, which becomes a keypoint of dimension 2. K such keypoints
+        are created.
+        Returns:
+            out (torch.Tensor or tuple): mean keypoints of shape [B, K, 2], and possibly
+                keypoint variance of shape [B, K, 2, 2] corresponding to the covariance
+                under the 2D spatial softmax distribution
+        """
+        assert feature.shape[1] == self._in_c
+        assert feature.shape[2] == self._in_h
+        assert feature.shape[3] == self._in_w
+        if self.nets is not None:
+            feature = self.nets(feature)
+
+        # [B, K, H, W] -> [B * K, H * W] where K is number of keypoints
+        feature = feature.reshape(-1, self._in_h * self._in_w)
+        # 2d softmax normalization
+        attention = torch.nn.functional.softmax(feature / self.temperature, dim=-1)
+        # [1, H * W] x [B * K, H * W] -> [B * K, 1]
+        # for spatial coordinate mean in x and y dimensions
+        expected_x = torch.sum(self.pos_x * attention, dim=1, keepdim=True)
+        expected_y = torch.sum(self.pos_y * attention, dim=1, keepdim=True)
+        # stack to [B * K, 2]
+        expected_xy = torch.cat([expected_x, expected_y], 1)
+        # reshape to [B, K, 2]
+        feature_keypoints = expected_xy.view(-1, self._num_kp, 2)
+
+        if self.training:
+            noise = torch.randn_like(feature_keypoints) * self.noise_std
+            feature_keypoints += noise
+
+        if self.output_variance:
+            # treat attention as a distribution
+            # and compute second-order statistics to return
+            expected_xx = torch.sum(
+                self.pos_x * self.pos_x * attention, dim=1, keepdim=True
+            )
+            expected_yy = torch.sum(
+                self.pos_y * self.pos_y * attention, dim=1, keepdim=True
+            )
+            expected_xy = torch.sum(
+                self.pos_x * self.pos_y * attention, dim=1, keepdim=True
+            )
+            var_x = expected_xx - expected_x * expected_x
+            var_y = expected_yy - expected_y * expected_y
+            var_xy = expected_xy - expected_x * expected_y
+            # stack to [B * K, 4] and then reshape to [B, K, 2, 2]
+            # where last 2 dims are covariance matrix
+            feature_covar = torch.cat([var_x, var_xy, var_xy, var_y], 1).reshape(
+                -1, self._num_kp, 2, 2
+            )
+            feature_keypoints = (feature_keypoints, feature_covar)
+
+        return feature_keypoints
+
+
+def _replace_bn_with_gn(root_module, features_per_group=16):
+    """
+    Replace every nn.BatchNorm2d with an equivalent nn.GroupNorm.
+    DP paper recommendation: small per-device batches make BN unstable; GN avoids that.
+    """
+    for name, child in list(root_module.named_children()):
+        if isinstance(child, nn.BatchNorm2d):
+            num_groups = max(1, child.num_features // features_per_group)
+            setattr(root_module, name, nn.GroupNorm(
+                num_groups=num_groups,
+                num_channels=child.num_features,
+            ))
+        else:
+            _replace_bn_with_gn(child, features_per_group=features_per_group)
+    return root_module
+
 
 # For vanilla diffusion policy
 class ResNet18_mod(nn.Module):
     """
-    A custom feature extractor based on ResNet 18
+    Diffusion-policy RGB backbone: torchvision ResNet-18 with BatchNorm replaced by
+    GroupNorm, avgpool/fc dropped, SpatialSoftmax pool over the final feature map.
+    Output: (B, num_kp * 2) keypoint coords.
     """
 
-    def __init__(self, observation_space: spaces.Box):
+    def __init__(self, observation_space: spaces.Box, num_kp=32, pretrained=False):
         super().__init__()
-
-        # We assume CxHxW images (channels first)
         n_input_channels = observation_space.shape[0]
-        
-        self.obs_encoder = ObservationEncoder(feature_activation=torch.nn.ReLU)
 
-        net_kwargs = {
-            "input_shape": observation_space.shape,
-            "backbone_class": "ResNet18Conv", 
-            "backbone_kwargs": {"pretrained": False, "input_coord_conv": False},
-            "pool_class": "SpatialSoftmax",
-            "pool_kwargs": {"num_kp": 32},
-        }
-        
-        self.obs_encoder.register_obs_key(
-            name="observation",
-            shape=observation_space.shape,
-            net_class="VisualCore",
-            net_kwargs=net_kwargs
+        net = resnet18(weights=('IMAGENET1K_V1' if pretrained else None))
+
+        # patch first conv to accept the env's channel count
+        if n_input_channels != net.conv1.in_channels:
+            net.conv1 = nn.Conv2d(
+                in_channels=n_input_channels,
+                out_channels=net.conv1.out_channels,
+                kernel_size=net.conv1.kernel_size,
+                stride=net.conv1.stride,
+                padding=net.conv1.padding,
+                bias=net.conv1.bias is not None,
+            )
+
+        # BN -> GN
+        net = _replace_bn_with_gn(net)
+
+        # drop avgpool + fc, keep only conv stages
+        self.backbone = nn.Sequential(*list(net.children())[:-2])
+
+        # probe to get the feature-map shape for SpatialSoftmax init
+        with torch.no_grad():
+            probe = self.backbone(torch.zeros(1, n_input_channels, *observation_space.shape[1:]))
+        c_feat, h_feat, w_feat = int(probe.shape[1]), int(probe.shape[2]), int(probe.shape[3])
+
+        self.pool = SpatialSoftmax(
+            input_shape=(c_feat, h_feat, w_feat),
+            num_kp=num_kp,
         )
-        
-        # Before constructing the encoder, make sure we register all of our observation keys with corresponding modalities
-        # (this will determine how they are processed during training)
-        ObsUtils.initialize_obs_modality_mapping_from_dict({
-            "rgb": ["observation"],
-            "low_dim": []
-        })
-        
-        self.obs_encoder.make()
+        self.num_kp = num_kp
 
     def forward(self, x):
-        inputs = {'observation': x.float()}
-        output = self.obs_encoder(inputs)
-        return output
+        feat = self.backbone(x.float())  # (B, 512, H', W')
+        kp = self.pool(feat)  # (B, num_kp, 2)
+        return kp.flatten(1)

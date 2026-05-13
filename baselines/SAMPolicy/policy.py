@@ -15,6 +15,7 @@ from torchvision import transforms
 from tqdm import tqdm
 
 from baselines.SAMPolicy.feature_extractors import DenseActionSpaceDQN
+from baselines.SAMPolicy.guide_policy import SAMGuidePolicy
 from envs_training.training_SAM_policy.env import BoxPushSAMEnv
 
 logging.getLogger("pymunk").propagate = False
@@ -193,14 +194,17 @@ class BoxPushSAM:
 
         # Q(s, a) for selected actions
         output = policy_net(state_batch)  # (B, 1, H, W)
+        # use the actual batch size (may differ from self.batch_size when the
+        # mixed expert+online sample is partial -> JSRL warmup edge case)
+        bsz = state_batch.size(0)
         state_action_values = (
-            output.view(self.batch_size, -1)
+            output.view(bsz, -1)
             .gather(1, action_batch.unsqueeze(1))
             .squeeze(1)
         )
 
         # bootstrap target -> double DQN if enabled
-        next_state_values = torch.zeros(self.batch_size, dtype=torch.float32, device=self.device)
+        next_state_values = torch.zeros(bsz, dtype=torch.float32, device=self.device)
         if self.use_double_dqn:
             with torch.no_grad():
                 best_action = (
@@ -318,6 +322,9 @@ class BoxPushSAM:
             episode = ckpt["episode"]
             optimizer.load_state_dict(ckpt["optimizer"])
             replay_buffer = ckpt["replay_buffer"]
+            # backwards compat: older checkpoints don't have expert_buffer
+            if "expert_buffer" in ckpt and ckpt["expert_buffer"] is not None:
+                expert_buffer = ckpt["expert_buffer"]
             print(f"=> loaded checkpoint '{ckpt_path}' (timestep: {start_timestep})")
             logging.info(f"=> loaded checkpoint '{ckpt_path}' (timestep: {start_timestep})")
         else:
@@ -338,6 +345,32 @@ class BoxPushSAM:
 
         state, _ = env.reset()
         total_timesteps_with_warmup = total_timesteps + learning_starts
+
+        # JSRL: guide-policy acts for the guide_h steps of each episode then DQN kicks in
+        # h decays linearly from episode_t_max to 0 over h_decay_timesteps
+        # "Expert" buffer holds guide-driven transitions separately so they're never
+        # evicted by the FIFO online buffer
+        jsrl_cfg = self.cfg.get("jsrl", {})
+        use_jsrl = bool(jsrl_cfg.get("enabled", False))
+        h_decay_timesteps = int(jsrl_cfg.get("h_decay_timesteps", 100000))
+        expert_buffer_size = int(jsrl_cfg.get("expert_buffer_size", 50000))
+        expert_batch_frac = float(jsrl_cfg.get("expert_batch_frac", 0.5))
+        guide = SAMGuidePolicy() if use_jsrl else None
+        expert_buffer = ReplayBuffer(expert_buffer_size) if use_jsrl else None
+        if use_jsrl:
+            guide.reset(env)
+
+        def _compute_guide_h(ts):
+            if not use_jsrl:
+                return 0
+            progress = max(0, ts - learning_starts) / max(h_decay_timesteps, 1)
+            frac = max(0.0, 1.0 - progress)
+            h_max_curr = int(env.episode_t_max * frac)
+            return random.randint(0, h_max_curr) if h_max_curr > 0 else 0
+
+        ep_step = 0
+        guide_h = _compute_guide_h(start_timestep)
+        guide_steps_used = 0
 
         # per episode totals -> printed at episode end
         ep_reward = 0.0
@@ -361,11 +394,17 @@ class BoxPushSAM:
             else:
                 exploration_eps = self.final_exploration
 
-            # select action
-            action, _ = policy.step(state, exploration_eps=exploration_eps)
+            # select action -> guide rolls in for first guide_h steps of episode
+            used_guide = use_jsrl and ep_step < guide_h
+            if used_guide:
+                action = guide.act(env)
+                guide_steps_used += 1
+            else:
+                action, _ = policy.step(state, exploration_eps=exploration_eps)
 
             # step env
             next_state, reward, terminated, truncated, info = env.step(action)
+            ep_step += 1
             ministeps = info["ministeps"]
             done = terminated or truncated
             ep_reward += reward
@@ -375,8 +414,11 @@ class BoxPushSAM:
             ep_hit_placed_count += int(info["hit_placed_box"])
             ep_wall_hit_count += int(info["reward_wall_penalty"] < 0)
 
-            # store transition -> next_state is None if episode ended, so DQN bootstrap doesn't carry across episodes
-            replay_buffer.push(state, action, reward, ministeps, next_state if not done else None)
+            # store transition -> guide-driven goes to expert buffer (doesn't get evicted and is always available)
+            # DQN-driven goes to online buffer
+            target_buf = expert_buffer if used_guide else replay_buffer
+            target_buf.push(state, action, reward, ministeps,
+                            next_state if not done else None)
             state = next_state
 
             # reset on episode end
@@ -387,12 +429,13 @@ class BoxPushSAM:
                     tag = "DONE"
                 else:
                     tag = "?"
+                jsrl_str = f" guide={guide_steps_used}/{guide_h}" if use_jsrl else ""
                 print(
                     f"\n[ep {episode + 1}] {tag}; reward={ep_reward:+.2f} "
                     f"(task={ep_r_task:+.2f} pbrs={ep_r_pbrs:+.2f} wall={ep_r_wall:+.2f})  "
                     f"placed={info['cumulative_boxes_placed']}/{len(env.goal_slots)}  "
                     f"hit_placed={ep_hit_placed_count} wall_hits={ep_wall_hit_count}; "
-                    f"steps={info['step']}; tol={env.goal_tolerance:.4f}",
+                    f"steps={info['step']}; tol={env.goal_tolerance:.4f}{jsrl_str}",
                     flush=True,
                 )
                 logging.info(
@@ -400,13 +443,22 @@ class BoxPushSAM:
                     f"task={ep_r_task:+.2f} pbrs={ep_r_pbrs:+.2f} wall={ep_r_wall:+.2f} "
                     f"placed={info['cumulative_boxes_placed']} "
                     f"hit_placed={ep_hit_placed_count} wall_hits={ep_wall_hit_count}"
+                    f"{jsrl_str}"
                 )
+
+                # log JSRL stats before resetting them (tensorboard block below uses these)
+                if use_jsrl:
+                    train_summary_writer.add_scalar("jsrl/guide_h", guide_h, timestep + 1)
+                    train_summary_writer.add_scalar("jsrl/guide_steps_used", guide_steps_used, timestep + 1)
+
                 ep_reward = 0.0
                 ep_r_task = 0.0
                 ep_r_pbrs = 0.0
                 ep_r_wall = 0.0
                 ep_hit_placed_count = 0
                 ep_wall_hit_count = 0
+                ep_step = 0
+                guide_steps_used = 0
 
                 episode += 1
                 frac = min(episode / DECAY_EPS, 1.0)
@@ -414,15 +466,41 @@ class BoxPushSAM:
                 env._set_goal_tol(new_tol)
 
                 state, _ = env.reset()
+                if use_jsrl:
+                    guide.reset(env)
+                    guide_h = _compute_guide_h(timestep + 1)
 
             # train DQN once warmup is over and buffer has enough samples
-            if timestep >= learning_starts and len(replay_buffer) >= self.batch_size:
-                batch = replay_buffer.sample(self.batch_size)
-                train_info = self.update_policy(
-                    policy.policy_net, target_net, optimizer, batch, policy.apply_transform
-                )
-                for k, v in train_info.items():
-                    meters.update(k, v)
+            # mixed batch: expert_batch_frac of samples come from the guide's
+            # transitions (never evicted), rest from the online FIFO buffer.
+            if timestep >= learning_starts:
+                batch = None
+                
+                if use_jsrl:
+                    n_expert = max(1, int(self.batch_size * expert_batch_frac))
+                    n_online = self.batch_size - n_expert
+                    if (len(expert_buffer) >= n_expert
+                            and len(replay_buffer) >= n_online):
+                        eb = expert_buffer.sample(n_expert)
+                        ob = replay_buffer.sample(n_online)
+                        # transition is a namedtuple so concat by field
+                        batch = Transition(
+                            state=eb.state + ob.state,
+                            action=eb.action + ob.action,
+                            reward=eb.reward + ob.reward,
+                            ministeps=eb.ministeps + ob.ministeps,
+                            next_state=eb.next_state + ob.next_state,
+                        )
+                    
+                if batch is None and len(replay_buffer) >= self.batch_size:
+                    batch = replay_buffer.sample(self.batch_size)
+                
+                if batch is not None:
+                    train_info = self.update_policy(
+                        policy.policy_net, target_net, optimizer, batch, policy.apply_transform
+                    )
+                    for k, v in train_info.items():
+                        meters.update(k, v)
 
             # update target net
             if (timestep + 1) % target_update_freq == 0:
@@ -445,6 +523,9 @@ class BoxPushSAM:
                 train_summary_writer.add_scalar("episode_reward_components/task", info["reward_task"], timestep + 1)
                 train_summary_writer.add_scalar("episode_reward_components/pbrs", info["reward_pbrs"], timestep + 1)
                 train_summary_writer.add_scalar("episode_reward_components/wall_penalty", info["reward_wall_penalty"], timestep + 1)
+                train_summary_writer.add_scalar("buffer/online_size", len(replay_buffer), timestep + 1)
+                if use_jsrl:
+                    train_summary_writer.add_scalar("buffer/expert_size", len(expert_buffer), timestep + 1)
 
             # checkpoint
             if (timestep + 1) % self.checkpoint_freq == 0 or timestep + 1 == total_timesteps_with_warmup:
@@ -463,6 +544,7 @@ class BoxPushSAM:
                         "episode": episode,
                         "optimizer": optimizer.state_dict(),
                         "replay_buffer": replay_buffer,
+                        "expert_buffer": expert_buffer,
                     },
                     temp_checkpoint_path,
                 )
