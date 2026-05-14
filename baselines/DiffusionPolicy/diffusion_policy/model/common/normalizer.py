@@ -5,8 +5,8 @@ import zarr
 import numpy as np
 import torch
 import torch.nn as nn
-from diffusion_policy.common.pytorch_util import dict_apply
-from diffusion_policy.model.common.dict_of_tensor_mixin import DictOfTensorMixin
+from baselines.DiffusionPolicy.diffusion_policy.common.pytorch_util import dict_apply
+from baselines.DiffusionPolicy.diffusion_policy.model.common.dict_of_tensor_mixin import DictOfTensorMixin
 
 # from: https://github.com/real-stanford/diffusion_policy/model/common/normalizer.py
 

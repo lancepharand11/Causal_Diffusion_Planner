@@ -782,9 +782,94 @@ class CausalTrajDecoder(nn.Module):
 
         return out 
 
+    def forward_joint(self, robot_window, obj_window, diffusion_t,
+                      skill_token, goal_pose, target_pose, robot_pose, other_box_poses,
+                      static_map, movable_map, box_mask):
+        """
+        Joint forward -> models P(robot, object) directly. No factorization.
+        Both trajs are noised at the SAME diffusion_t and denoised together in one pass.
+
+        Same decoder arch as the 2 phase path: same scene encoder, same DiTBlocks,
+        same adaLN conditioning, same two final layers (one per traj type).
+        Differences vs phase B:
+            - robot tokens are NOISY (instead of clean conditioning)
+            - no spatial mask -> robot and box attend to each other freely since both are
+              being denoised together
+            - both final layers fire -> noise pred for robot AND box
+
+        args:
+            - robot_window: (B, To + Ta, robot_pose_dim) -> [clean hist + NOISY future at t]
+            - obj_window:   (B, To + Ta, box_pose_dim)   -> [clean hist + NOISY future at t]
+            - all other args match forward_phase()
+
+        returns:
+            - robot_eps: (B, To + Ta, robot_pose_dim) noise pred for the full window
+            - box_eps:   (B, To + Ta, box_pose_dim)   noise pred for the full window
+              -> caller slices [:, n_obs_steps:] for the future portion
+        """
+        device = robot_window.device
+
+        scene_dict = self.encoder_scene(other_box_poses, static_map, movable_map, box_mask)
+
+        # K=2 token stack: k=0 robot (noisy), k=1 box (noisy)
+        robot = self.robot_proj(robot_window.unsqueeze(2))  # (B, T, 1, D)
+        box = self.box_proj(obj_window.unsqueeze(2))  # (B, T, 1, D)
+        x = torch.cat([robot, box], dim=2)  # (B, T, 2, D)
+
+        x = x + self.temporal_pos_emb
+
+        # differentiate robot vs box tokens (same as phase B)
+        traj_ids = torch.arange(2, device=device)
+        x = x + self.traj_embedding(traj_ids)[None, None, :, :]
+
+        # ! reuse phase B's embed -> K=2 token layout matches it. Joint training only has
+        # one phase, so no need for a separate phase id
+        x = x + self.phase_embed.weight[1]
+
+        # split scene_dict for the two cross-attns
+        if scene_dict is None:
+            static_c = None
+            scene_c = None
+            scene_kpm = None
+        else:
+            static_c = scene_dict.get("static")
+            scene_c = scene_dict.get("scene")
+            scene_kpm = scene_dict.get("scene_kpm")
+
+        # appr feature -> dist into adaLN, box_rf + push dir as cross-attn tokens (same as forward_phase)
+        box_rf = self.to_robot_frame(target_pose[..., :2], robot_pose[..., :2], robot_pose[..., 2])
+        disp_vec = goal_pose - target_pose[..., :2]
+        disp_vec_rf = self.to_robot_frame(disp_vec, torch.zeros_like(disp_vec), robot_pose[..., 2])
+        dist = disp_vec_rf.norm(dim=-1, keepdim=True) + 1e-7
+        disp_vec_rf_unit = disp_vec_rf / dist
+        box_tok = self.box_token_proj(box_rf).unsqueeze(1)
+        dir_tok = self.dir_token_proj(disp_vec_rf_unit).unsqueeze(1)
+        appr_tok = torch.cat([box_tok, dir_tok], dim=1)  # (B, 2, D)
+
+        # adaLN cond is skill + t + dist
+        y = self.cond_fusion(
+            torch.cat([self.skill_embed(skill_token), self.t_embedder(diffusion_t), self.dist_mlp(dist)], dim=-1)
+        )
+
+        # ! joint: spatial_mask=None -> robot and box can attend across K freely (both noisy, both denoised)
+        spatial_mask = None
+        for block in self.blocks:
+            x = block(x, y, static_c=static_c, scene_c=scene_c,
+                      spatial_mask=spatial_mask, scene_kpm=scene_kpm,
+                      appr_tokens=appr_tok)
+
+        # split outputs by K and project each through its own final layer
+        robot_out = x[:, :, 0, :].unsqueeze(2)
+        box_out = x[:, :, 1, :].unsqueeze(2)
+        robot_eps = self.phase_A_final_layer(robot_out, y).squeeze(2)
+        box_eps = self.phase_B_final_layer(box_out, y).squeeze(2)
+
+        return robot_eps, box_eps  # both (B, To + Ta, pose_dim)
+
     def forward(self, robot_window, obj_window, diffusion_t,
                 skill_token, goal_pose, target_pose, robot_pose, other_box_poses,
-                static_map, movable_map, box_mask, robot_window_for_phase_b=None):
+                static_map, movable_map, box_mask, robot_window_for_phase_b=None,
+                joint=False):
         """
         ! NOTE: use for training only
         Models P(robot) and P(object | robot).
@@ -796,7 +881,16 @@ class CausalTrajDecoder(nn.Module):
         target_pose: (B, box_pose_dim) -> WORLD-frame target box pose at obs_step (adaLN cond)
         robot_pose: (B, 3) -> WORLD-frame robot pose at obs_step, anchors the local robot frame
         robot_window_for_phase_b: (B, To + Ta, robot_pose_dim) -> robot noised to the next (more denoised) timestep.
+        joint: if True -> single joint pass (no factorization). Both windows are noisy at the
+               same diffusion_t and denoised together. Goes through forward_joint.
         """
+        # joint dispatch -> still routed through forward() so DDP grad sync stays intact
+        if joint:
+            return self.forward_joint(
+                robot_window, obj_window, diffusion_t, skill_token, goal_pose,
+                target_pose, robot_pose, other_box_poses, static_map, movable_map, box_mask,
+            )
+
         B, T = robot_window.shape[:2]
 
         scene_dict = self.encoder_scene(other_box_poses, static_map, movable_map, box_mask)

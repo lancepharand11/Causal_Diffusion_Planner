@@ -3,9 +3,9 @@ import copy
 import torch
 import torch.nn as nn
 import torchvision
-from diffusion_policy.model.vision.crop_randomizer import CropRandomizer
-from diffusion_policy.model.common.module_attr_mixin import ModuleAttrMixin
-from diffusion_policy.common.pytorch_util import dict_apply, replace_submodules
+from baselines.DiffusionPolicy.diffusion_policy.model.vision.crop_randomizer import CropRandomizer
+from baselines.DiffusionPolicy.diffusion_policy.model.common.module_attr_mixin import ModuleAttrMixin
+from baselines.DiffusionPolicy.diffusion_policy.common.pytorch_util import dict_apply, replace_submodules
 
 
 class MultiImageObsEncoder(ModuleAttrMixin):

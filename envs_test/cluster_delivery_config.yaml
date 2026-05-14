@@ -26,3 +26,9 @@ static_obstacles:
 # upper bound on outer plan-step iterations in evaluate() before forcing a timeout.
 # each plan step = one diffusion replan + executing all Tp waypoints.
 max_plan_steps: 200
+
+# physical env.step() budget per episode -> primary timeout for offline diffusion
+# methods so the cap is consistent across compdiffuser / interleave / sequential /
+# DP regardless of how many env.steps each method runs per plan_step. SAM uses
+# sam.episode_t_max separately.
+max_env_steps: 35000

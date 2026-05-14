@@ -13,7 +13,7 @@ import numpy as np
 # import robomimic.utils.tensor_utils as TensorUtils
 # import robomimic.utils.obs_utils as ObsUtils
 
-from diffusion_policy.policy_components.diffusion_components import *
+from baselines.DiffusionPolicy.diffusion_policy.policy_components.diffusion_components import *
 
 class ResNet18(BaseFeaturesExtractor):
     """

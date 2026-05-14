@@ -2,6 +2,7 @@ import argparse
 import math
 import os
 import random
+import time
 
 import numpy as np
 import pygame
@@ -17,6 +18,8 @@ from envs_common.common.controller.position_controller import PositionController
 from envs_common.common.renderer import Renderer
 from envs_common.common.robot import Robot
 from envs_common.common.sim_utils import generate_sim_agent
+from envs_test.eval_recorder import EvalRecorder
+from envs_test.eval_metrics import SubtaskSnapshot, compute_spl_and_push_eff
 from trajectory_planner.planner_components.trajectory_decoder import CausalTrajDecoder
 from tsp_planner.planner import TSPPlanner
 import skills.types
@@ -125,6 +128,12 @@ class MultiBoxTestEnv(BaseEnv):
         # per-env timeout for the outer plan-step loop; falls back to 600 if the
         # test yaml hasn't set it
         self.max_plan_steps = int(self.test_cfg.get("max_plan_steps", 600))
+        # per-env physical env.step() budget. primary timeout for offline diffusion
+        # methods -> uniform across compdiffuser / interleave / sequential / DP so
+        # the cap doesn't silently scale with each method's per-plan inner-loop
+        # length (CompDiffuser's L_total >> Tp would let it run ~8x more env.steps
+        # under a plan_step-only cap). SAM ignores this and uses sam.episode_t_max.
+        self.max_env_steps = int(self.test_cfg.get("max_env_steps", 35000))
 
         if assignment_strategy not in self.VALID_STRATEGIES:
             raise ValueError(f"Unknown assignment_strategy: {assignment_strategy}. "
@@ -183,6 +192,11 @@ class MultiBoxTestEnv(BaseEnv):
         # = TSP failed for this episode, stay on greedy fallback.
         self._tsp_tour_pairs = None
 
+        # eval-recorder bookkeeping (reset per episode)
+        self.placement_order = []      # [(box_idx, goal_idx), ...] in placement order
+        self.n_robot_wall_hits = 0     # bumped by pymunk begin callback
+        self.n_box_wall_hits = 0       # bumped by pymunk begin callback
+
         if not pygame.get_init():
             pygame.init()
         if not render_on:
@@ -196,9 +210,19 @@ class MultiBoxTestEnv(BaseEnv):
 
         h_rw = self.space.add_collision_handler(COL_ROBOT, COL_WALL)
         h_rw.pre_solve = self._prevent_boundary_intersection
+        h_rw.begin = self._count_robot_wall_hit
 
         h_bw = self.space.add_collision_handler(COL_BOX, COL_WALL)
         h_bw.pre_solve = self._prevent_boundary_intersection
+        h_bw.begin = self._count_box_wall_hit
+
+    def _count_robot_wall_hit(self, arbiter, space, data):
+        self.n_robot_wall_hits += 1
+        return True
+
+    def _count_box_wall_hit(self, arbiter, space, data):
+        self.n_box_wall_hits += 1
+        return True
 
     def _prevent_boundary_intersection(self, arbiter, space, data):
         """
@@ -531,6 +555,10 @@ class MultiBoxTestEnv(BaseEnv):
         Record a placement and signal the outer test loop to replan.
         """
         body = self.box_bodies[box_idx]
+        # eval-recorder bookkeeping: only append on the FIRST mark for this box
+        if box_idx not in self.placed_boxes:
+            self.placement_order.append((int(box_idx), int(goal_idx)))
+        
         self.placed_boxes.add(box_idx)
         self.filled_goals.add(goal_idx)
         self.placed_box_poses[box_idx] = (body.position.x, body.position.y, body.angle)
@@ -599,6 +627,11 @@ class MultiBoxTestEnv(BaseEnv):
         self.episode_discard = False
         self.replan_now = False
         self._tsp_tour_pairs = None
+
+        # eval-recorder bookkeeping
+        self.placement_order = []
+        self.n_robot_wall_hits = 0
+        self.n_box_wall_hits = 0
 
         if seed is not None:
             random.seed(seed)
@@ -690,6 +723,13 @@ class MultiBoxTestEnv(BaseEnv):
         """returns: (2,) [x, y] for box at index idx"""
         b = self.box_bodies[idx]
         return np.array([b.position.x, b.position.y], dtype=np.float32)
+
+    def get_all_box_centers(self):
+        """returns: (N_boxes, 2) [x, y] centers of all boxes in spawn order"""
+        return np.array(
+            [[b.position.x, b.position.y] for b in self.box_bodies],
+            dtype=np.float32,
+        )
 
     def dist_robot_to_box(self, idx):
         """Euclidean distance from robot to box[idx] in meters"""
@@ -893,7 +933,8 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
              goal_tolerance=None, trained_DDP=True, seed=42,
              assignment_strategy="greedy", debug_plot_no_guidance=False,
              n_comp=None, b_s=40, top_n=5, probe_b_s=4, cfg_scale=2.0,
-             guidance_method=None, sam_cfg_path=None):
+             guidance_method=None, sam_cfg_path=None,
+             eval_out_dir=None):
     """
     Run multi-box push evaluation w/ the given env class.
 
@@ -936,6 +977,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
             render_on=render_on, goal_tolerance=goal_tolerance, seed=seed,
             assignment_strategy=assignment_strategy,
             base_cfg_path=base_cfg_path, sam_cfg_path=sam_cfg_path,
+            eval_out_dir=eval_out_dir,
         )
 
     # load model
@@ -950,6 +992,13 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         from trajectory_planner.sequential_diffusion import SequentialDiffusionPlanner
         eval_cfg = SequentialEvalConfig(seed=seed)
         policy = SequentialDiffusionPlanner.from_checkpoint(
+            ckpt_path, eval_cfg, trained_DDP=trained_DDP)
+    elif model_type == "joint":
+        # joint planner has no guidance hooks -> base EvalConfig is enough
+        from trajectory_planner.eval_config import EvalConfig
+        from trajectory_planner.joint_diffusion import JointDiffusionPlanner
+        eval_cfg = EvalConfig(seed=seed)
+        policy = JointDiffusionPlanner.from_checkpoint(
             ckpt_path, eval_cfg, trained_DDP=trained_DDP)
     elif model_type == "compdiffuser":
         from baselines.CompDiffuser.eval_config import EvalConfig as CompDiffEvalConfig
@@ -982,37 +1031,33 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         debug_plot_no_guidance=debug_plot_no_guidance,
     )
 
-    # CompDiffuser plans entire traj in 1 shot q_s -> q_g w/o env conditioning
-    # so it skips the ObsBuilder + k-nearest setup
+
+    occ_cfg = cfg["occ"]
+    needs_full_obs = (model_type != "compdiffuser")
+    # DP is trained on world-frame robot / target / movable trajectories
+    # the trajectory planner baselines train on robot-frame
+    # ObsBuilder.to_robot_frame switches between
+    obs_builder = ObsBuilder(
+        occ_size=occ_cfg["local_map_pixel_width"],
+        local_map_width=occ_cfg["local_map_width"],
+        k_nearest=(policy.k_nearest if needs_full_obs else 0),
+        n_obs_steps=(policy.n_obs_steps if needs_full_obs else 1),
+        dilate_static=occ_cfg.get("dilate_static", False),
+        robot_radius=cfg["robot"]["bumper_width"] / 2,
+        # Required for the 3-channel segmented movable map [robot, target_box, goal_slot]
+        goal_half_extent=cfg["box"]["length"] / 2.0,
+        to_robot_frame=(not is_dp) if needs_full_obs else False,
+    )
+    k_nearest = policy.k_nearest if needs_full_obs else 0
+
     if model_type == "compdiffuser":
-        obs_builder = None
-        k_nearest = 0
         if n_comp is None:
             n_comp = policy.K
-        # OLD: T_per_chunk = max(policy.h_o + 2, policy.t_max // 2)
-        # chunk length is fixed at policy.t_max; n_comp is the only knob for
-        # plan length. Total length = n_comp * t_max - (n_comp - 1) * h_o.
+        # chunk length is fixed at policy.t_max -> n_comp is the only knob for plan length
         L_total = n_comp * policy.t_max - (n_comp - 1) * policy.h_o
         print(f"CompDiffuser: n_comp={n_comp}, t_max={policy.t_max}, "
               f"h_o={policy.h_o}, L_total={L_total}, "
               f"b_s={b_s}, top_n={top_n}, probe_b_s={probe_b_s}, cfg_scale={cfg_scale}")
-    else:
-        occ_cfg = cfg["occ"]
-        # DP is trained on world-frame robot / target / movable trajectories 
-        # the trajectory planner baselines train on robot-frame
-        # ObsBuilder.to_robot_frame switches between
-        obs_builder = ObsBuilder(
-            occ_size=occ_cfg["local_map_pixel_width"],
-            local_map_width=occ_cfg["local_map_width"],
-            k_nearest=policy.k_nearest,
-            n_obs_steps=policy.n_obs_steps,
-            dilate_static=occ_cfg.get("dilate_static", False),
-            robot_radius=cfg["robot"]["bumper_width"] / 2,
-            # Required for the 3-channel segmented movable map [robot, target_box, goal_slot]
-            goal_half_extent=cfg["box"]["length"] / 2.0,
-            to_robot_frame=(not is_dp),
-        )
-        k_nearest = policy.k_nearest
 
     controller = PositionController(
         map_width=cfg["arena"]["width"],
@@ -1024,13 +1069,94 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     obs_dt = cfg["sim"]["obs_dt"]
     render_dt = 1.0 / cfg.get("render_fps", 30)
     frames_per_segment = int(round(obs_dt / render_dt))
-    # per-env, comes from the test yaml (fallback 600). See <env>_config.yaml.
+    # OLD: gated the episode timeout solely on plan_step. one plan_step is
+    # very different work across methods (CompDiffuser's max_segments scales
+    # with L_total = n_comp * t_max - (n_comp-1) * h_o, while interleave /
+    # sequential / DP run just Tp * frames_per_segment env.steps per replan).
+    # so the same plan_step cap let CompDiffuser burn ~8x more physical env
+    # steps before timing out -> 50k env.steps in a single episode w/o
+    # hitting the cap. switched the primary cap to env.step_count, uniform
+    # across all offline diffusion methods. plan_step cap kept as a soft
+    # safety bound only.
+    # max_plan_steps = env.max_plan_steps
     max_plan_steps = env.max_plan_steps
+    max_env_steps = env.max_env_steps
+    print(f"Diffusion eval: max_env_steps={max_env_steps}, "
+          f"max_plan_steps={max_plan_steps} (soft)")
 
     clock = pygame.time.Clock() if render_on else None  # to cap frame rate
 
     successes = 0
     results = []
+
+    # eval recorder
+    recorder = None
+    if eval_out_dir is not None:
+        recorder = EvalRecorder(
+            out_dir=eval_out_dir,
+            model_name=model_type,
+            tolerance=env.goal_tolerance,
+            n_episodes=n_episodes,
+            meta={
+                "seed": seed,
+                "assignment_strategy": assignment_strategy,
+                "apply_guidance": apply_guidance,
+                "guidance_method": guidance_method,
+                "n_comp": n_comp, "b_s": b_s, "top_n": top_n,
+                "probe_b_s": probe_b_s, "cfg_scale": cfg_scale,
+                "env_label": env_cls.ENV_LABEL,
+                "env_width": env.env_width, "env_height": env.env_height,
+                "occ_ppm": obs_builder.occ_ppm,
+                "robot_radius_m": cfg["robot"]["bumper_width"] / 2,
+                "box_length_m": cfg["box"]["length"],
+                "box_width_m": cfg["box"]["width"],
+            },
+        )
+
+    def _take_snapshot(step_idx):
+        """Snapshot current env state -> SubtaskSnapshot for SPL helper."""
+        return SubtaskSnapshot(
+            step_idx=step_idx,
+            robot_xy=env.get_robot_pose_4d()[:2].copy(),
+            box_positions=env.get_all_box_centers(),
+            static_map=obs_builder.build_global_static_map(
+                space=env.space,
+                env_width=env.env_width,
+                env_height=env.env_height,
+                placed_box_shapes=[env.box_shapes[i] for i in env.placed_boxes],
+                wall_collision_type=COL_WALL,
+            ),
+        )
+
+    # eval-recorder per-episode state
+    robot_xy_per_step = []
+    skill_per_step = []
+    snapshots = []
+
+    def _capture_step():
+        """
+        Call once per env.step(): log robot xy + skill, snap any new placement
+        """
+        if recorder is None:
+            return
+
+        rxy = env.get_robot_pose_4d()[:2].copy()
+        robot_xy_per_step.append(rxy)
+        skill_per_step.append(env.current_skill or "NavigateTo")
+        recorder.log_step(box_centroids=env.get_all_box_centers(), robot_xy=rxy)
+        _capture_placements()
+
+    def _capture_placements():
+        """
+        Snap any placements that happened since the last call 
+        """
+        if recorder is None:
+            return
+        
+        while len(snapshots) - 1 < len(env.placement_order):
+            snap = _take_snapshot(step_idx=len(robot_xy_per_step))
+            snapshots.append(snap)
+            recorder.log_box_placement(static_map_after=snap.static_map)
 
     # robot-centric RGB crop is only needed for Diffusion Policy -> otherwise skip render
     def _capture_rgb():
@@ -1038,7 +1164,8 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
 
     for ep in range(n_episodes):
         env.reset(seed=seed + ep)
-        if obs_builder is not None:
+
+        if needs_full_obs:
             obs_builder.reset()
 
         current_box_idx = None
@@ -1049,7 +1176,25 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         success = False
         plan_step = 0
 
-        while plan_step < max_plan_steps and not done:
+        # reset per-episode trace state -> clear in place so closures stay bound
+        robot_xy_per_step.clear()
+        skill_per_step.clear()
+        snapshots.clear()
+        if recorder is not None:
+            recorder.start_episode(
+                episode=ep, seed=seed + ep, n_boxes_total=env.n_goals,
+                goal_positions_xy=np.array(env.goal_positions, dtype=np.float32),
+                box_initial_positions_xy=env.get_all_box_centers(),
+                initial_static_map=obs_builder.build_global_static_map(
+                    space=env.space,
+                    env_width=env.env_width, env_height=env.env_height,
+                    placed_box_shapes=[],
+                    wall_collision_type=COL_WALL,
+                ),
+            )
+            snapshots.append(_take_snapshot(step_idx=0))
+
+        while env.step_count < max_env_steps and plan_step < max_plan_steps and not done:
             # cleared each iteration so the flag only persists within one plan execution
             env.replan_now = False
 
@@ -1064,8 +1209,8 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                     done = True
                     break
 
-                # fresh obs buffer for new target (skipped for compdiffuser - no obs_builder)
-                if obs_builder is not None:
+                # fresh obs buffer for new target (skipped for compdiffuser)
+                if needs_full_obs:
                     obs_builder.reset()
                     robot_pose = env.get_robot_pose_4d()
                     target_pos = env.get_box_pos_2d(current_box_idx)
@@ -1158,12 +1303,15 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                         push_unit = refined
 
                 q_g = _build_q_g(push_unit)
+                _t0_inf = time.perf_counter()
                 tau_comp, _, _ = policy.sample_future_poses(
                     q_s=q_s_t,
                     q_g=torch.from_numpy(q_g).to(device),
                     n_comp=n_comp, b_s=b_s, top_n=top_n,
                     cfg_scale=cfg_scale,
                 )
+                if recorder is not None:
+                    recorder.log_inference_ms((time.perf_counter() - _t0_inf) * 1000.0)
                 # tau_comp: (L_comp, 6) WORLD frame, already un-normalized
                 # only robot dims feed the controller -> box predictions dropped from execution
                 future_np = tau_comp[:, :policy.robot_dim].detach().cpu().numpy()  # (L_comp, 4)
@@ -1205,6 +1353,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                 gen_main = (torch.Generator(device=device).manual_seed(cmp_seed)
                             if do_compare_sample else None)
 
+                _t0_inf = time.perf_counter()
                 if model_type == "interleave":
                     robot_future, _ = policy.sample_future_poses(
                         robot_history_norm=norm['robot_traj'],
@@ -1252,6 +1401,8 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                         apply_guidance=apply_guidance,
                         generator=gen_main,
                     )
+                if recorder is not None:
+                    recorder.log_inference_ms((time.perf_counter() - _t0_inf) * 1000.0)
 
                 # unnormalize traj -> DP is trained world-frame so output is already world
                 # interleave / sequential are robot-frame so rotate back to world
@@ -1335,6 +1486,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                             robot_pose_4d, path_xy, lookahead_dist=L_d, dt=ctrl_dt)
 
                         env.step((fwd, ang))
+                        _capture_step()
 
                         if render_on:
                             env.render()
@@ -1344,9 +1496,15 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                             seg_arrived = True
                             break
 
+                        # could reach in loop for longer horizon plans like CompDiff
+                        if env.step_count >= max_env_steps:
+                            done = True
+                            break
+
                     # check placement
                     if env.check_box_at_goal(current_box_idx, current_goal_idx):
                         env.mark_box_placed(current_box_idx, current_goal_idx)
+                        _capture_placements()
                         print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
                               f"  ({len(env.placed_boxes)}/{env.n_goals})")
                         if len(env.placed_boxes) == env.n_goals:
@@ -1357,6 +1515,9 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                     if env.episode_discard:
                         print(f"  !!! Placed box disturbed, episode discarded")
                         done = True
+                        break
+
+                    if done:
                         break
 
                     if seg_arrived:
@@ -1374,6 +1535,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                             robot_pose_4d, env.planned_path, t_elapsed, move_signs, dt=ctrl_dt)
 
                         env.step((fwd, ang))
+                        _capture_step()
                         t_elapsed += ctrl_dt
 
                         if render_on:
@@ -1386,6 +1548,16 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                         # if env.replan_now:
                         #     break
 
+                        # uniform env.step budget across diffusion methods ->
+                        # check inside the frame loop so we don't overshoot by
+                        # a full waypoint segment before terminating
+                        if env.step_count >= max_env_steps:
+                            done = True
+                            break
+
+                    if done:  # env-step budget exhausted in inner frame loop
+                        break
+
                     # # placement happened mid-segment -> bail out of wp loop -> replan
                     # # avoids robot following the now-stale plan and disturbing the placed box
                     # if env.replan_now:
@@ -1396,8 +1568,8 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                     #         done = True
                     #     break
 
-                    # push obs after each segment (skipped for compdiffuser -> no obs_builder)
-                    if obs_builder is not None:
+                    # push obs after each segment (skipped for compdiffuser)
+                    if needs_full_obs:
                         robot_pose = env.get_robot_pose_4d()
                         target_pos = env.get_box_pos_2d(current_box_idx)
                         k_pos, k_mask = env.get_k_nearest_unplaced(current_box_idx, k_nearest)
@@ -1407,6 +1579,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                     # check placement
                     if env.check_box_at_goal(current_box_idx, current_goal_idx):
                         env.mark_box_placed(current_box_idx, current_goal_idx)
+                        _capture_placements()
                         print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
                               f"  ({len(env.placed_boxes)}/{env.n_goals})")
                         if len(env.placed_boxes) == env.n_goals:
@@ -1428,18 +1601,62 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
             reason = "discard" if env.episode_discard else "timeout"
             print(f"  Episode {ep + 1}/{n_episodes}: FAIL ({reason})")
 
+        if recorder is not None:
+            _capture_placements()  # defensive: catch any placement not yet snapshotted
+
+            if success:
+                failure_mode = None
+            elif env.episode_discard:
+                failure_mode = "placed_box_knocked"
+            else:
+                failure_mode = "timeout"
+
+            spl_per_box, push_eff_per_box, _ = compute_spl_and_push_eff(
+                snapshots=snapshots,
+                placement_order=env.placement_order,
+                goal_positions_xy=np.array(env.goal_positions, dtype=np.float32),
+                robot_xy_per_step=(np.array(robot_xy_per_step)
+                                   if robot_xy_per_step else np.zeros((0, 2))),
+                skill_per_step=skill_per_step,
+                env_width=env.env_width, env_height=env.env_height,
+                ppm=obs_builder.occ_ppm,
+                world_to_px_fn=obs_builder.world_to_global_px,
+            )
+
+            if len(robot_xy_per_step) >= 2:
+                arr = np.asarray(robot_xy_per_step)
+                total_robot_dist = float(np.linalg.norm(np.diff(arr, axis=0), axis=1).sum())
+            else:
+                total_robot_dist = 0.0
+
+            recorder.end_episode(
+                success=success,
+                failure_mode=failure_mode,
+                steps=env.step_count,
+                total_robot_dist=total_robot_dist,
+                boxes_placed=len(env.placed_boxes),
+                placement_order=env.placement_order,
+                spl_per_box=spl_per_box,
+                push_eff_per_box=push_eff_per_box,
+                wall_collisions_robot=env.n_robot_wall_hits,
+                wall_collisions_object=env.n_box_wall_hits,
+            )
+
     print(f"\n{'='*50}")
     print(f"  Env: {env_cls.ENV_LABEL}  |  Model: {model_type}  |  Assignment: {assignment_strategy}")
     print(f"  Tolerance: {env.goal_tolerance:.4f}m")
     print(f"  Success: {successes}/{n_episodes} ({100 * successes / max(n_episodes, 1):.1f}%)")
     print(f"{'='*50}")
 
+    if recorder is not None:
+        recorder.close()
     env.close()
     return results
 
 
 def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, seed,
-                  assignment_strategy, base_cfg_path, sam_cfg_path):
+                  assignment_strategy, base_cfg_path, sam_cfg_path,
+                  eval_out_dir=None):
     """
     SAM-policy evaluation loop. Each plan-step:
       1. compute next (box, goal) via env.compute_next_assignment()
@@ -1499,6 +1716,72 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
     successes = 0
     results = []
 
+    # eval recorder + ObsBuilder for SPL helper (None -> recording disabled)
+    # for SAM's eval only need its world-frame static_map + world->px functions
+    recorder = None
+    obs_builder_for_spl = None
+    if eval_out_dir is not None:
+        occ_cfg = sam_cfg["occ"]
+        obs_builder_for_spl = ObsBuilder(
+            occ_size=occ_cfg["local_map_pixel_width"],
+            local_map_width=occ_cfg["local_map_width"],
+            k_nearest=0, n_obs_steps=1,
+            dilate_static=occ_cfg.get("dilate_static", False),
+            robot_radius=sam_cfg["robot"]["bumper_width"] / 2,
+            goal_half_extent=None, to_robot_frame=False,
+        )
+        recorder = EvalRecorder(
+            out_dir=eval_out_dir,
+            model_name="sam",
+            tolerance=env.goal_tolerance,
+            n_episodes=n_episodes,
+            meta={
+                "seed": seed,
+                "assignment_strategy": assignment_strategy,
+                "env_label": env_cls.ENV_LABEL,
+                "env_width": env.env_width, "env_height": env.env_height,
+                "occ_ppm": obs_builder_for_spl.occ_ppm,
+                "robot_radius_m": sam_cfg["robot"]["bumper_width"] / 2,
+                "sam_episode_t_max": max_plan_steps,
+                "sam_cfg_path": sam_cfg_path,
+            },
+        )
+
+    def _take_snapshot(step_idx):
+        return SubtaskSnapshot(
+            step_idx=step_idx,
+            robot_xy=env.get_robot_pose_4d()[:2].copy(),
+            box_positions=env.get_all_box_centers(),
+            static_map=obs_builder_for_spl.build_global_static_map(
+                space=env.space,
+                env_width=env.env_width, env_height=env.env_height,
+                placed_box_shapes=[env.box_shapes[i] for i in env.placed_boxes],
+                wall_collision_type=COL_WALL,
+            ),
+        )
+
+    # per-episode trace state -> cleared in place each episode
+    robot_xy_per_step = []
+    skill_per_step = []
+    snapshots = []
+
+    def _capture_step():
+        if recorder is None:
+            return
+        rxy = env.get_robot_pose_4d()[:2].copy()
+        robot_xy_per_step.append(rxy)
+        skill_per_step.append(env.current_skill or "NavigateTo")
+        recorder.log_step(box_centroids=env.get_all_box_centers(), robot_xy=rxy)
+        _capture_placements()
+
+    def _capture_placements():
+        if recorder is None:
+            return
+        while len(snapshots) - 1 < len(env.placement_order):
+            snap = _take_snapshot(step_idx=len(robot_xy_per_step))
+            snapshots.append(snap)
+            recorder.log_box_placement(static_map_after=snap.static_map)
+
     for ep in range(n_episodes):
         env.reset(seed=seed + ep)
         adapter.reset()
@@ -1508,6 +1791,23 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
         done = False
         success = False
         plan_step = 0
+
+        robot_xy_per_step.clear()
+        skill_per_step.clear()
+        snapshots.clear()
+        if recorder is not None:
+            recorder.start_episode(
+                episode=ep, seed=seed + ep, n_boxes_total=env.n_goals,
+                goal_positions_xy=np.array(env.goal_positions, dtype=np.float32),
+                box_initial_positions_xy=env.get_all_box_centers(),
+                initial_static_map=obs_builder_for_spl.build_global_static_map(
+                    space=env.space,
+                    env_width=env.env_width, env_height=env.env_height,
+                    placed_box_shapes=[],
+                    wall_collision_type=COL_WALL,
+                ),
+            )
+            snapshots.append(_take_snapshot(step_idx=0))
 
         while plan_step < max_plan_steps and not done:
             env.replan_now = False
@@ -1536,11 +1836,15 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
 
             # SAM action: build obs -> argmax -> SPFA-routed path via SAMPositionController
             obs = adapter.build_obs()
+            _t0_inf = time.perf_counter()
             action_idx, _ = policy.step(obs, exploration_eps=0.0)
+            if recorder is not None:
+                recorder.log_inference_ms((time.perf_counter() - _t0_inf) * 1000.0)
 
             if action_idx == 0:
                 # 'stay' -> just advance one render frame
                 env.step((0.0, 0.0))
+                _capture_step()
                 if render_on:
                     env.render()
                     clock.tick(env.render_fps)
@@ -1567,6 +1871,7 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
                     render_fn=(env.render if render_on else None),
                     clock=clock,
                     render_fps=env.render_fps,
+                    step_callback=_capture_step,
                 )
 
             # placement is auto-marked inside env.step() (via check_box_at_goal)
@@ -1591,12 +1896,55 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
             reason = "discard" if env.episode_discard else "timeout"
             print(f"  Episode {ep + 1}/{n_episodes}: FAIL ({reason})")
 
+        if recorder is not None:
+            _capture_placements()
+
+            if success:
+                failure_mode = None
+            elif env.episode_discard:
+                failure_mode = "placed_box_knocked"
+            else:
+                failure_mode = "timeout"
+
+            spl_per_box, push_eff_per_box, _ = compute_spl_and_push_eff(
+                snapshots=snapshots,
+                placement_order=env.placement_order,
+                goal_positions_xy=np.array(env.goal_positions, dtype=np.float32),
+                robot_xy_per_step=(np.array(robot_xy_per_step)
+                                   if robot_xy_per_step else np.zeros((0, 2))),
+                skill_per_step=skill_per_step,
+                env_width=env.env_width, env_height=env.env_height,
+                ppm=obs_builder_for_spl.occ_ppm,
+                world_to_px_fn=obs_builder_for_spl.world_to_global_px,
+            )
+
+            if len(robot_xy_per_step) >= 2:
+                arr = np.asarray(robot_xy_per_step)
+                total_robot_dist = float(np.linalg.norm(np.diff(arr, axis=0), axis=1).sum())
+            else:
+                total_robot_dist = 0.0
+
+            recorder.end_episode(
+                success=success,
+                failure_mode=failure_mode,
+                steps=env.step_count,
+                total_robot_dist=total_robot_dist,
+                boxes_placed=len(env.placed_boxes),
+                placement_order=env.placement_order,
+                spl_per_box=spl_per_box,
+                push_eff_per_box=push_eff_per_box,
+                wall_collisions_robot=env.n_robot_wall_hits,
+                wall_collisions_object=env.n_box_wall_hits,
+            )
+
     print(f"\n{'='*50}")
     print(f"  Env: {env_cls.ENV_LABEL}  |  Model: sam  |  Assignment: {assignment_strategy}")
     print(f"  Tolerance: {env.goal_tolerance:.4f}m")
     print(f"  Success: {successes}/{n_episodes} ({100 * successes / max(n_episodes, 1):.1f}%)")
     print(f"{'='*50}")
 
+    if recorder is not None:
+        recorder.close()
     env.close()
     return results
 
@@ -1604,10 +1952,10 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
 def make_eval_parser(description="Multi-box push test"):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--model_type", type=str,
-                        choices=["interleave", "sequential", "compdiffuser", "sam", "Diffusion Policy"],
+                        choices=["interleave", "sequential", "joint", "compdiffuser", "sam", "Diffusion Policy"],
                         required=True)
     parser.add_argument("--ckpt_path", type=str, required=True)
-    parser.add_argument("--n_episodes", type=int, default=10)
+    parser.add_argument("--n_episodes", type=int, default=5)
     parser.add_argument("--render", action="store_true", help="Show pygame rendering")
     parser.add_argument("--apply_guidance", action="store_true", default=False, help="applies guidance based sampling (interleave/sequential only)")
     parser.add_argument("--guidance_method", type=str, choices=["dps", "mpgd"], default=None,
@@ -1640,6 +1988,8 @@ def make_eval_parser(description="Multi-box push test"):
                         help="sam: path to SAM env config yaml (obs/action geometry + "
                              "controller params). Defaults to envs_training/training_SAM_policy/config.yaml.")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--eval_out_dir", type=str, default=None,
+                        help="If set, record per-episode metrics to this dir")
     return parser
 
 
@@ -1672,4 +2022,5 @@ def run_from_args(env_cls):
         cfg_scale=args.cfg_scale,
         guidance_method=args.guidance_method,
         sam_cfg_path=args.sam_cfg_path,
+        eval_out_dir=args.eval_out_dir,
     )

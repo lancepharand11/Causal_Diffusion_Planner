@@ -1,10 +1,10 @@
 #!/bin/bash
 #SBATCH --job-name=diffusion_policy_baseline
 #SBATCH --nodes=1
-#SBATCH --tasks-per-node=2
-#SBATCH --gres=gpu:h100:2
+#SBATCH --tasks-per-node=4
+#SBATCH --gres=gpu:4
 #SBATCH --cpus-per-task=12
-#SBATCH --mem=280G
+#SBATCH --mem=128G
 #SBATCH --time=48:00:00
 #SBATCH --mail-user=l2pharan@uwaterloo.ca
 #SBATCH --mail-type=ALL
@@ -62,8 +62,10 @@ export ZARR_PATH="$SLURM_TMPDIR/replay.zarr"
 pip check || echo "WARN: pip check reported issues"
 
 # create output directories
-RUN_DIR="$PKG_DIR/logs/diffusion_policy"
-CKPT_DIR="$PKG_DIR/checkpoints/diffusion_policy"
+# RUN_DIR="$PKG_DIR/logs/diffusion_policy"
+# CKPT_DIR="$PKG_DIR/checkpoints/diffusion_policy"
+RUN_DIR="$SCRATCH/runs_diffusion_policy"
+CKPT_DIR="$SCRATCH/checkpoints_diffusion_policy"
 
 mkdir -p "$RUN_DIR" "$CKPT_DIR"
 
@@ -85,6 +87,7 @@ srun python3 -u "$TRAIN_SCRIPT" \
     --env_config_path "$ENV_CFG" \
     --log_dir "$RUN_DIR" \
     --ckpt_dir "$CKPT_DIR" \
-    --train_DDP
+    --train_DDP \
+    --pin_memory
 
 echo "Done"

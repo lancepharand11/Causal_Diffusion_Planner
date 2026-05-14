@@ -170,9 +170,17 @@ class BoxPushSAM:
     SAM baseline policy for multi-box pushing
     Online DQN trained in BoxPushSAMEnv at the tightest test tolerance
     """
-    def __init__(self, model_name="sam_model", model_path=None, cfg=None) -> None:
+    def __init__(self, model_name="sam_model", model_path=None, cfg=None, out_dir=None) -> None:
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model_path = model_path or os.path.join(os.path.dirname(__file__), "models/")
+        self.out_dir = out_dir
+        # OLD: model_path always rooted under SAMPolicy/. Now: prefer out_dir/models/ when out_dir is set.
+        # self.model_path = model_path or os.path.join(os.path.dirname(__file__), "models/")
+        if model_path is not None:
+            self.model_path = model_path
+        elif out_dir is not None:
+            self.model_path = os.path.join(out_dir, "models/")
+        else:
+            self.model_path = os.path.join(os.path.dirname(__file__), "models/")
         self.model_name = model_name
         self.model = None
         self.cfg = cfg
@@ -279,10 +287,23 @@ class BoxPushSAM:
             logging.warning(f"sam.pbrs_gamma={env_pbrs_gamma} != train.gamma={self.gamma}")
 
         # checkpoint and log paths
-        checkpoint_path = os.path.join(
-            os.path.dirname(__file__), f"checkpoint/{job_id}/checkpoint-{self.model_name}.pt"
-        )
-        log_dir = os.path.join(os.path.dirname(__file__), "output_logs/")
+        # OLD: hardcoded under baselines/SAMPolicy/ — kept as fallback when out_dir is not given.
+        # checkpoint_path = os.path.join(
+        #     os.path.dirname(__file__), f"checkpoint/{job_id}/checkpoint-{self.model_name}.pt"
+        # )
+        # log_dir = os.path.join(os.path.dirname(__file__), "output_logs/")
+        if self.out_dir is not None:
+            # out_dir is already job-namespaced externally (e.g., $SCRATCH/runs/sam/$SLURM_JOB_ID),
+            # so checkpoint/ is flat under it (matches what train_script.sh mkdir's).
+            checkpoint_path = os.path.join(
+                self.out_dir, f"checkpoint/checkpoint-{self.model_name}.pt"
+            )
+            log_dir = os.path.join(self.out_dir, "output_logs/")
+        else:
+            checkpoint_path = os.path.join(
+                os.path.dirname(__file__), f"checkpoint/{job_id}/checkpoint-{self.model_name}.pt"
+            )
+            log_dir = os.path.join(os.path.dirname(__file__), "output_logs/")
         os.makedirs(log_dir, exist_ok=True)
         logging.basicConfig(filename=os.path.join(log_dir, f"{self.model_name}.log"), level=logging.DEBUG)
         logging.info(f"starting training... Job ID: {job_id}")

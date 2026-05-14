@@ -23,19 +23,26 @@ class ClusterDeliveryTestEnv(MultiBoxTestEnv):
     CAPTION = "Cluster Delivery Test"
     ENV_LABEL = "Cluster-Delivery"
 
-    def render(self):
+    def render(self, highlight_goal=True, show_goals=True, show_goal_labels=True,
+               show_hud=True, show_path=True, update_display=True):
         if not self.render_on or self.renderer is None:
             return
         self.renderer.window.fill(self.renderer.background_color)
-        self._draw_goals()
-        self._draw_shapes()
+        if show_goals:
+            self._draw_goals(highlight_current=highlight_goal, show_labels=show_goal_labels)
+        self._draw_shapes(highlight_target=highlight_goal)
         # cosmetic-only overlay: wall pymunk bodies stay solid (robot can't pass),
-        # we just paint the background over the wall section to fake an opening
-        self._draw_wall_openings()
-        self._draw_docking_labels()
-        self._draw_planned_path()
-        self._draw_hud()
-        pygame.display.update()
+        # we just paint the background over the wall section to fake an opening.
+        # gate on show_hud so DP's clean RGB capture matches training (no overlays).
+        if show_hud:
+            self._draw_wall_openings()
+            self._draw_docking_labels()
+        if show_path:
+            self._draw_planned_path()
+        if show_hud:
+            self._draw_hud()
+        if update_display:
+            pygame.display.update()
 
     def _draw_wall_openings(self):
         bg = self.renderer.background_color
@@ -68,14 +75,15 @@ if __name__ == "__main__":
 
     """
      python envs_test/cluster_delivery_env.py --model_type interleave \
-                        --ckpt_path multi_box_planner_ckpts/20260512-1130_4_ddim/epoch_0080.pt \
+                        --ckpt_path multi_box_planner_ckpts/20260512-1130_4_ddim_int_seq/epoch_0080.pt \
                         --apply_guidance \
                         --guidance_method dps \
                         --assignment tsp \
                         --debug_plot_no_guidance \
-                        --goal_tolerance 0.02 \
+                        --goal_tolerance 0.01 \
                         --trained_ddp \
                         --render \
+                        --eval_out_dir trajectory_planner/eval \
                         --seed 8
     """
     
@@ -114,18 +122,30 @@ if __name__ == "__main__":
 
     """
     python envs_test/cluster_delivery_env.py --model_type compdiffuser \
-                        --ckpt_path baselines/CompDiffuser/checkpoints_compdiffuser/20260510-2001_K4_ho4/epoch_0130.pt \
-                        --goal_tolerance 0.02 \
+                        --ckpt_path baselines/CompDiffuser/checkpoints_compdiffuser/20260513-1136_horizon10_ho4/epoch_0130.pt \
+                        --goal_tolerance 0.04 \
                         --trained_ddp \
                         --n_comp 2 --b_s 40 --top_n 10 --probe_b_s 4 --cfg_scale 2.0 \
                         --render \
-                        --seed 12
+                        --eval_out_dir baselines/CompDiffuser/eval \
+                        --seed 8
     """
-    
+
+
     """
     python envs_test/cluster_delivery_env.py --model_type sam \
-                        --ckpt_path baselines/SAMPolicy/checkpoint/3541011/model-sam_model250000.pt \
+                        --ckpt_path baselines/SAMPolicy/checkpoint/3562557/model-sam_model55000.pt \
                         --goal_tolerance 0.04 \
                         --render \
+                        --seed 12
+    """
+
+
+    """
+    python envs_test/cluster_delivery_env.py --model_type "Diffusion Policy" \
+                        --ckpt_path baselines/DiffusionPolicy/checkpoints/20260513-1106/epoch_0040.pt \
+                        --goal_tolerance 0.04 \
+                        --render \
+                        --trained_ddp \
                         --seed 8
     """

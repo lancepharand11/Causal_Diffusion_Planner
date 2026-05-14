@@ -1,5 +1,6 @@
 import math
 import torch
+import torch.distributed as dist
 import copy
 import numpy as np
 import pygame
@@ -7,7 +8,7 @@ from einops import rearrange
 from pathlib import Path
 from typing import Dict
 from scipy.ndimage import distance_transform_edt
-from diffusion_policy.common.pytorch_util import dict_apply
+from baselines.DiffusionPolicy.diffusion_policy.common.pytorch_util import dict_apply
 # from diffusion_policy.common.replay_buffer import ReplayBuffer
 # from diffusion_policy.common.sampler import (
 #     SequenceSampler, get_val_mask, downsample_mask
@@ -16,8 +17,8 @@ from envs_training.training_offline_methods.utils.replay_buffer import ReplayBuf
 from envs_training.training_offline_methods.utils.sampler import (
     SequenceSampler, get_val_mask, downsample_mask
 )
-from diffusion_policy.model.common.normalizer import LinearNormalizer, SingleFieldLinearNormalizer
-from diffusion_policy.common.normalize_util import get_image_range_normalizer
+from baselines.DiffusionPolicy.diffusion_policy.model.common.normalizer import LinearNormalizer, SingleFieldLinearNormalizer
+from baselines.DiffusionPolicy.diffusion_policy.common.normalize_util import get_image_range_normalizer
 from skills.vocab import DEFAULT_SKILL_VOCAB
 from trajectory_planner.dataset import (
     _world_polygon_to_robot_pixels,
@@ -75,13 +76,24 @@ class Dataset(torch.utils.data.Dataset):
         self.n_obs = n_obs
         self.k_nearest = k_nearest
 
-        self.replay_buffer = ReplayBuffer.copy_from_path(
-            zarr_path, keys=[
-                'rgb', 'all_poses', 'box_placed', 'target_box_idx',
-                'goal_box_position', 'skill_label',
-                'static_map', 'movable_map',
-                'next_push_goal',
-            ])
+        zarr_keys = [
+            'rgb', 'all_poses', 'box_placed', 'target_box_idx',
+            'goal_box_position', 'skill_label',
+            'static_map', 'movable_map',
+            'next_push_goal',
+        ]
+
+        # stagger by rank so rank 0 finishes its open before others start
+        if dist.is_available() and dist.is_initialized():
+            r = dist.get_rank()
+            if r == 0:
+                self.replay_buffer = ReplayBuffer.copy_from_path(zarr_path, keys=zarr_keys)
+            dist.barrier()
+            if r != 0:
+                self.replay_buffer = ReplayBuffer.copy_from_path(zarr_path, keys=zarr_keys)
+            dist.barrier()
+        else:
+            self.replay_buffer = ReplayBuffer.copy_from_path(zarr_path, keys=zarr_keys)
 
         # geometry for on-the-fly segmented movable map + EDT
         self.robot_body_polys = (
@@ -421,23 +433,3 @@ class Dataset(torch.utils.data.Dataset):
         data = self._sample_to_data(sample)
         torch_data = dict_apply(data, torch.from_numpy)
         return torch_data
-
-
-def test():
-    import os
-    zarr_path = os.path.expanduser('data_combined/merged.zarr')
-    dataset = Dataset(zarr_path, horizon=16, n_obs=4, k_nearest=3, val_ratio=0.1)
-    first = dataset[0]
-    print("image:             ", first['obs']['image'].shape)
-    print("robot_traj:        ", first['obs']['robot_traj'].shape)
-    print("target_traj:       ", first['obs']['target_traj'].shape)
-    print("goal_pose:         ", first['obs']['goal_pose'].shape)
-    print("static_map:        ", first['obs']['static_map'].shape)
-    print("movable_map:       ", first['obs']['movable_map'].shape)
-    print("movable_positions: ", first['obs']['movable_positions'].shape)
-    print("box_mask:          ", first['obs']['box_mask'].shape)
-    print("skill_token:       ", first['obs']['skill_token'])
-    print("actions:           ", first['action'].shape)
-
-if __name__ == "__main__":
-    test()

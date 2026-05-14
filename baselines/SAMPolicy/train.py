@@ -16,9 +16,12 @@ def main():
                         help="path to env config yaml; defaults to training_SAM_policy/config.yaml")
     parser.add_argument("--model_name", default="sam_model",
                         help="name prefix for saved model + checkpoint files")
+    parser.add_argument("--out_dir", default=None,
+                        help="run output root; writes checkpoint/, output_logs/, models/ under it. "
+                             "If unset, falls back to legacy paths under baselines/SAMPolicy/.")
     args = parser.parse_args()
 
-    policy = BoxPushSAM(model_name=args.model_name, cfg=args.config_file)
+    policy = BoxPushSAM(model_name=args.model_name, cfg=args.config_file, out_dir=args.out_dir)
     policy.train(job_id=args.job_id)
 
 

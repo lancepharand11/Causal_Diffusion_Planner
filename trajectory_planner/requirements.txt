@@ -24,3 +24,4 @@ shapely
 networkx
 matplotlib
 pygame
+pymunk==6.11.1

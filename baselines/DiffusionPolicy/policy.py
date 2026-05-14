@@ -13,18 +13,17 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
-from einops import reduce
 from dataclasses import dataclass
 from diffusers.schedulers.scheduling_ddpm import DDPMScheduler
-from diffusion_policy.policy_components.obs_encoder import ResNet18_mod
-from diffusion_policy.model.vision.workspace_obs_encoder import WorkspaceObsEncoder
-from dataset import Dataset
+from baselines.DiffusionPolicy.diffusion_policy.policy_components.obs_encoder import ResNet18_mod
+from baselines.DiffusionPolicy.diffusion_policy.model.vision.workspace_obs_encoder import WorkspaceObsEncoder
+from baselines.DiffusionPolicy.dataset import Dataset
 
-from diffusion_policy.model.common.normalizer import LinearNormalizer
-from diffusion_policy.model.diffusion.conditional_unet1d import ConditionalUnet1D
-from diffusion_policy.model.diffusion.mask_generator import LowdimMaskGenerator
-from diffusion_policy.model.vision.multi_image_obs_encoder import MultiImageObsEncoder
-from diffusion_policy.common.pytorch_util import dict_apply, optimizer_to
+from baselines.DiffusionPolicy.diffusion_policy.model.common.normalizer import LinearNormalizer
+from baselines.DiffusionPolicy.diffusion_policy.model.diffusion.conditional_unet1d import ConditionalUnet1D
+from baselines.DiffusionPolicy.diffusion_policy.model.diffusion.mask_generator import LowdimMaskGenerator
+from baselines.DiffusionPolicy.diffusion_policy.model.vision.multi_image_obs_encoder import MultiImageObsEncoder
+from baselines.DiffusionPolicy.diffusion_policy.common.pytorch_util import dict_apply, optimizer_to
 # from diffusion_policy.model.diffusion.ema_model import EMAModel
 # from diffusion_policy.model.common.lr_scheduler import get_scheduler
 from trajectory_planner.planner_components.lr_scheduler import get_scheduler
@@ -34,6 +33,7 @@ from trajectory_planner.planner_components.ema_model import EMAModel
 @dataclass
 class EvalConfig:
     zarr_path: Path = Path("data_combined/merged.zarr")
+    env_config_path: str = "envs_training/training_offline_methods/config.yaml"
     horizon: int = 16
     n_obs_steps: int = 4
     n_action_steps: int = 8
@@ -203,22 +203,19 @@ class DiffusionUnetImagePolicy:
             prediction_type="epsilon",
         )
 
-        act_shape={"action": {"shape": (eval_cfg.action_dim,)}}
-        dataset = Dataset(
-            zarr_path=eval_cfg.zarr_path,
-            horizon=eval_cfg.horizon,
-            n_obs=eval_cfg.n_obs_steps,
-            k_nearest=eval_cfg.k_nearest,
-            pad_before=eval_cfg.n_obs_steps - 1,
-            pad_after=eval_cfg.n_action_steps - 1,
-            seed=eval_cfg.seed,
-            val_ratio=0.1,
-            max_train_episodes=None,
-        )
-        sample = dataset[0]
-        obs = sample["obs"]
-        _, C, H, W  = obs["image"].shape         # (T, C, H, W)
-        _, H_m, W_m  = obs["static_map"].shape    # (1, H_m, W_m)
+        act_shape = {"action": {"shape": (eval_cfg.action_dim,)}}
+
+        # derive shapes from env yaml so we don't need to load the training zarr at eval time
+        import yaml
+        with open(os.path.expanduser(eval_cfg.env_config_path), 'r') as f:
+            env_cfg = yaml.safe_load(f)
+        local_image_width = float(env_cfg['occ']['local_image_width'])
+        render_scale = float(env_cfg['render_scale'])
+        crop_px = int(round(local_image_width * render_scale))
+        C, H, W = 3, crop_px, crop_px
+        H_m = W_m = int(env_cfg['occ']['local_map_pixel_width'])
+        # static_map gets EDT channel; movable_map is 3-ch segmented (matches dataset config)
+        static_n_ch, movable_n_ch = 2, 3
 
         observation_space = gym.spaces.Box(low=0, high=255, shape=(C, H, W), dtype=np.uint8)
         rgb_backbone = ResNet18_mod(observation_space=observation_space)
@@ -233,6 +230,8 @@ class DiffusionUnetImagePolicy:
             map_feat_dim=64,
             skill_embed_dim=16,
             output_dim=512,
+            static_map_n_channels=static_n_ch,
+            movable_map_n_channels=movable_n_ch,
         )
 
         policy = cls(
@@ -364,8 +363,6 @@ class DiffusionUnetImagePolicy:
         Legacy MultiImageObsEncoder:
             All fields flattened to (B*To, ...) then reshaped to (B, To*feat_dim).
         """
-        from diffusion_policy.model.vision.workspace_obs_encoder import WorkspaceObsEncoder
-
         To = self.n_obs_steps
         if getattr(self.obs_encoder, 'handles_temporal', False):
             # Time-series fields have a leading T dimension; snapshot fields don't.
@@ -438,6 +435,8 @@ class DiffusionUnetImagePolicy:
         global_cond = None
         if self.obs_as_global_cond:
             global_cond = self._encode_obs(nobs, B)
+            print("global_cond stats:", global_cond.mean().item(), global_cond.std().item(),
+                  global_cond.min().item(), global_cond.max().item())
             dtype = global_cond.dtype
             cond_data = torch.zeros(size=(B, T, Da), device=device, dtype=dtype)
             cond_mask = torch.zeros_like(cond_data, dtype=torch.bool)
@@ -449,7 +448,7 @@ class DiffusionUnetImagePolicy:
             cond_mask = torch.zeros_like(cond_data, dtype=torch.bool)
             cond_data[:,:To,Da:] = nobs_features
             cond_mask[:,:To,Da:] = True
-
+        
         # run sampling
         nsample = self.conditional_sample(
             cond_data,
@@ -513,6 +512,8 @@ class DiffusionUnetImagePolicy:
 
         # compute loss mask
         loss_mask = ~condition_mask
+        # only interested in preds on the future
+        loss_mask[:, :self.n_obs_steps, :] = False
 
         # apply conditioning
         noisy_trajectory[condition_mask] = cond_data[condition_mask]
@@ -530,10 +531,8 @@ class DiffusionUnetImagePolicy:
             pred = model(noisy_trajectory, timesteps,
                 local_cond=local_cond, global_cond=global_cond)
             loss = F.mse_loss(pred, target, reduction='none')
-            loss_mask = loss_mask.to(loss.device)
-            loss = loss * loss_mask.type(loss.dtype)
-            loss = reduce(loss, 'b ... -> b (...)', 'mean')
-            loss = loss.mean()
+            loss_mask = loss_mask.to(loss.device).type(loss.dtype)
+            loss = (loss * loss_mask).sum() / loss_mask.sum().clamp(min=1.0)
         return loss
     
     def train(self,

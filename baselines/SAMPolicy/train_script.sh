@@ -42,11 +42,15 @@ pip install --no-deps "$REPO_ROOT/spfa"   # local source install, bypasses the i
 
 pip check || echo "WARN: pip check reported issues"
 
-# output dirs
-SAM_DIR="$REPO_ROOT/baselines/SAMPolicy"
-mkdir -p "$SAM_DIR/checkpoint/${SLURM_JOB_ID}"
-mkdir -p "$SAM_DIR/output_logs"
-mkdir -p "$SAM_DIR/models"
+# # output dirs
+# SAM_DIR="$REPO_ROOT/baselines/SAMPolicy"
+# mkdir -p "$SAM_DIR/checkpoint/${SLURM_JOB_ID}"
+# mkdir -p "$SAM_DIR/output_logs"
+# mkdir -p "$SAM_DIR/models"
+SAM_DIR="$REPO_ROOT/baselines/SAMPolicy"           # code path (read-only, /project OK)
+SAM_OUT="$SCRATCH/runs/sam/${SLURM_JOB_ID}"        # everything writable goes here
+mkdir -p "$SAM_OUT/checkpoint" "$SAM_OUT/output_logs" "$SAM_OUT/models"
+
 
 # imports
 export PYTHONPATH="$REPO_ROOT:$PYTHONPATH"
@@ -56,6 +60,7 @@ ls -l "$TRAIN_SCRIPT" || { echo "Missing $TRAIN_SCRIPT"; exit 1; }
 
 # launch training
 python3 -u "$TRAIN_SCRIPT" \
-    --job_id "${SLURM_JOB_ID}"
+    --job_id "${SLURM_JOB_ID}" \
+    --out_dir "$SAM_OUT"
 
 echo "Done"

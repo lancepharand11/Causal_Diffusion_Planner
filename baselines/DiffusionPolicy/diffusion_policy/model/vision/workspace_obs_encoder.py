@@ -1,6 +1,6 @@
 import torch
 import torch.nn as nn
-from diffusion_policy.model.common.module_attr_mixin import ModuleAttrMixin
+from baselines.DiffusionPolicy.diffusion_policy.model.common.module_attr_mixin import ModuleAttrMixin
 from trajectory_planner.planner_components.obs_encoder import BoxPoseMixerEncoder
 
 

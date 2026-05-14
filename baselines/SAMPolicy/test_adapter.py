@@ -384,7 +384,8 @@ class SAMTestAdapter:
         )
         return path, float(move_sign)
 
-    def drive_path(self, path, move_sign, render_fn=None, clock=None, render_fps=None):
+    def drive_path(self, path, move_sign, render_fn=None, clock=None, render_fps=None,
+                   step_callback=None):
         """
         Turn-then-drive follower mirroring BoxPushSAMEnv._execute_robot_path
         (benchnpin-style). Total frame budget across the whole path is
@@ -394,6 +395,9 @@ class SAMTestAdapter:
         Always ticks at least one env.step + render call (even on degenerate
         same-position paths) so the pygame window doesn't freeze and the outer
         plan_step counter doesn't run out without any motion.
+
+        step_callback: Used by the eval recorder to log per-frame robot xy +
+        skill + placement snapshots
 
         returns: (frames_used, distance_traveled, terminated)
             - terminated == True if env.episode_discard fired, all boxes placed,
@@ -410,6 +414,8 @@ class SAMTestAdapter:
         # step actually progresses time.
         if len(path) < 2:
             env.step((0.0, 0.0))
+            if step_callback is not None:
+                step_callback()
             frames = 1
             if render_fn is not None:
                 render_fn()
@@ -455,6 +461,8 @@ class SAMTestAdapter:
                 )
 
                 env.step((linear_cmd, angular_cmd))
+                if step_callback is not None:
+                    step_callback()
                 frames += 1
 
                 cur = (env._robot.position.x, env._robot.position.y)
@@ -487,6 +495,8 @@ class SAMTestAdapter:
         # plan_step burns through episode_t_max with no motion -> force one tick
         if frames == 0:
             env.step((0.0, 0.0))
+            if step_callback is not None:
+                step_callback()
             frames = 1
             if render_fn is not None:
                 render_fn()

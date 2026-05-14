@@ -18,13 +18,13 @@ class EvalConfig:
     # was saved in the checkpoint's model_cfg (or ModelConfig default for legacy ckpts)
     no_scene_encoder: Optional[bool] = False
     # print per-step guidance diagnostics ([push-diag], [guide-diag])
-    debug: bool = True
+    debug: bool = False
 
 
 @dataclass
 class SequentialEvalConfig(EvalConfig):
     n_refine_steps: int = 5  # post-hoc refinement iterations
-    refine_t_frac: float = 0.10  # noise level for refinement Tweedie
+    refine_t_frac: float = 0.15  # noise level for refinement Tweedie
 
     # user set tuning weights
     c_place: Optional[float] = 0.1  # assym overshoot cost on last box position 
@@ -42,7 +42,7 @@ class SequentialEvalConfig(EvalConfig):
     omega_c: float = 3.0
 
     # placement (C_place)
-    r_g: float = 0.2
+    r_g: float = 0.210
     alpha: float = 10.0
     w_under: float = 0.2
     delta: float = 0.1

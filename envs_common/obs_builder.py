@@ -214,6 +214,86 @@ class ObsBuilder:
 
         return grid
 
+    def world_to_global_px(self, wx, wy, env_width, env_height):
+        """
+        World coords -> global-map pixel (col, row).
+        Mirrors the convention used in build_global_static_map: origin at the
+        world bottom-left corner (-env_width/2, -env_height/2), col increases
+        with x, row increases as y decreases (image-top = world-top).
+        """
+        ppm = self.occ_ppm
+        col = int(round((wx + env_width / 2) * ppm))
+        row = int(round((env_height / 2 - wy) * ppm))
+        return (col, row)
+
+    def _rasterize_world_shapes_to_grid(self, shapes, env_width, env_height):
+        """
+        Rasterize world-frame pymunk Poly shapes into a (H, W) uint8 world-frame grid.
+        Helper for build_global_static_map; allows separate rasterization passes
+        (e.g. walls + static obstacles vs. placed boxes) so dilation can be
+        applied selectively.
+        """
+        ppm = self.occ_ppm
+        W_px = int(math.ceil(env_width * ppm))
+        H_px = int(math.ceil(env_height * ppm))
+
+        surf = pygame.Surface((W_px, H_px))
+        surf.fill((0, 0, 0))
+        for shape in shapes:
+            if not isinstance(shape, pymunk.Poly):
+                continue
+            world_verts = [shape.body.local_to_world(v) for v in shape.get_vertices()]
+            px = [self.world_to_global_px(v[0], v[1], env_width, env_height)
+                  for v in world_verts]
+            if len(px) >= 3:
+                pygame.draw.polygon(surf, (255, 255, 255), px)
+        arr = pygame.surfarray.array3d(surf)
+        return (arr[:, :, 0].T > 0).astype(np.uint8)
+
+    def build_global_static_map(self, space, env_width, env_height,
+                                placed_box_shapes=None,
+                                wall_collision_type=None,
+                                dilate=None):
+        """
+        World-frame binary occupancy of the whole arena.
+
+        Unlike build_static_map (robot-centric local crop), this covers the
+        full arena -> SPFA on this grid gives geodesic distances between
+        arbitrary world points (needed for SPL).
+
+        Dilation policy: walls + static obstacles are dilated by robot radius
+        (c-space inflation for safety). Placed boxes are NOT dilated -> their
+        c-space would otherwise invade adjacent unplaced goal slots and make
+        SPFA paths to those goals undefined
+
+        Returns: (H, W) uint8, 1 = obstacle, 0 = free.
+        Pixel/world conversion: see world_to_global_px.
+        """
+        # walls + static obstacles -> dilated layer
+        wall_shapes = []
+        if wall_collision_type is not None:
+            for s in space.shapes:
+                if not isinstance(s, pymunk.Poly):
+                    continue
+                if getattr(s, "collision_type", -1) == wall_collision_type:
+                    wall_shapes.append(s)
+        wall_grid = self._rasterize_world_shapes_to_grid(
+            wall_shapes, env_width, env_height
+        )
+        do_dilate = self.dilate_static if dilate is None else dilate
+        if do_dilate and getattr(self, "_dilate_kernel", None) is not None:
+            wall_grid = self._binary_dilation(
+                wall_grid, structure=self._dilate_kernel
+            ).astype(np.uint8)
+
+        # placed boxes -> raw (no dilation, see docstring)
+        if placed_box_shapes:
+            box_grid = self._rasterize_world_shapes_to_grid(
+                list(placed_box_shapes), env_width, env_height
+            )
+            return np.maximum(wall_grid, box_grid)
+        return wall_grid
+
     def build_movable_map(self, space, robot_body, unplaced_box_shapes):
         """
         Robot-centric binary occ: unplaced boxes + robot. Legacy 1-channel path.

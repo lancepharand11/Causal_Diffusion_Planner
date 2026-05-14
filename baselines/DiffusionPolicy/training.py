@@ -9,8 +9,8 @@ import gymnasium as gym
 from pathlib import Path
 
 from diffusers.schedulers.scheduling_ddpm import DDPMScheduler
-from diffusion_policy.policy_components.obs_encoder import ResNet18_mod
-from diffusion_policy.model.vision.workspace_obs_encoder import WorkspaceObsEncoder
+from baselines.DiffusionPolicy.diffusion_policy.policy_components.obs_encoder import ResNet18_mod
+from baselines.DiffusionPolicy.diffusion_policy.model.vision.workspace_obs_encoder import WorkspaceObsEncoder
 
 from baselines.DiffusionPolicy.policy import DiffusionUnetImagePolicy
 from dataset import Dataset

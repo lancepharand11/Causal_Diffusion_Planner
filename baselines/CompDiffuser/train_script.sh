@@ -58,9 +58,9 @@ export ZARR_PATH="$SLURM_TMPDIR/replay.zarr"
 
 pip check || echo "WARN: pip check reported issues"
 
-# CompDiffuser run output dirs (separate from the trajectory_planner ones)
-RUN_DIR="$PKG_DIR/baselines/CompDiffuser/runs_compdiffuser"
-CKPT_DIR="$PKG_DIR/baselines/CompDiffuser/checkpoints_compdiffuser"
+# CompDiffuser run output dirs
+RUN_DIR="$SCRATCH/runs_compdiffuser"
+CKPT_DIR="$SCRATCH/checkpoints_compdiffuser"
 
 mkdir -p "$RUN_DIR" "$CKPT_DIR"
 
