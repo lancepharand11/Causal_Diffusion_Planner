@@ -2,6 +2,7 @@ import argparse
 import os
 os.environ['PYTORCH_ENABLE_MPS_FALLBACK'] = '1'
 import copy
+import datetime
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -49,7 +50,9 @@ def init_distributed(train_ddp: bool):
 
     local_rank = rank % gpus_per_node
 
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    # 60-min watchdog: zarr load + first val pass can easily exceed the 10-min default
+    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size,
+                            timeout=datetime.timedelta(minutes=60))
     torch.cuda.set_device(local_rank)
     torch.backends.cudnn.benchmark = True
 
@@ -104,6 +107,10 @@ def main():
     # model
     parser.add_argument("--obs_as_global_cond", action="store_true", default=True)
     parser.add_argument("--diffusion_step_embed_dim", type=int, default=256)
+    parser.add_argument("--no_image_obs", action="store_true", default=False,
+                        help="Train without RGB images (drops ResNet backbone, "
+                             "skips rgb load from zarr). All other conditioning "
+                             "terms are kept.")
 
     # noise scheduler
     parser.add_argument("--scheduler_steps", type=int, default=1000)
@@ -193,8 +200,13 @@ def main():
         print(f"[Data]   movable_map shape  = ({movable_n_ch}, {H_m}, {W_m})")
 
     # ── obs encoder ──
-    observation_space = gym.spaces.Box(low=0, high=255, shape=(C, H, W), dtype=np.uint8)
-    rgb_backbone = ResNet18_mod(observation_space=observation_space)
+    if args.no_image_obs:
+        rgb_backbone = None
+        if rank in (0, None):
+            print("[Model] no_image_obs=True -> dropping RGB ResNet backbone")
+    else:
+        observation_space = gym.spaces.Box(low=0, high=255, shape=(C, H, W), dtype=np.uint8)
+        rgb_backbone = ResNet18_mod(observation_space=observation_space)
     obs_encoder = WorkspaceObsEncoder(
         rgb_model=rgb_backbone,
         rgb_feat_dim=rgb_feat_dim,
@@ -208,6 +220,7 @@ def main():
         output_dim=512,
         static_map_n_channels=static_n_ch,
         movable_map_n_channels=movable_n_ch,
+        no_image_obs=args.no_image_obs,
     )
 
     # ── noise scheduler ──
@@ -231,6 +244,7 @@ def main():
         rank=rank,
         local_rank=local_rank,
         seed=args.seed,
+        no_image_obs=args.no_image_obs,
     )
 
     if rank in (0, None):
@@ -262,6 +276,7 @@ def main():
         morph_aug_kernel=args.morph_aug_kernel,
         pose_jitter_xy_std=args.pose_jitter_xy_std,
         pose_jitter_angle_std=args.pose_jitter_angle_std,
+        no_image_obs=args.no_image_obs,
     )
     if rank in (0, None):
         print(f"[Data]   dataset size       = {len(dataset)}")

@@ -66,6 +66,7 @@ class DiffusionUnetImagePolicy:
             rank=None,
             local_rank=None,
             seed: int = 42,
+            no_image_obs: bool = False,
             # parameters passed to scheduler.step
             **kwargs):
         # set device using local rank
@@ -154,6 +155,7 @@ class DiffusionUnetImagePolicy:
         self.k_nearest = k_nearest
         self.n_future_steps = self.horizon - self.n_obs_steps
         self.seed = seed
+        self.no_image_obs = bool(no_image_obs)
         _policy_only_keys = {'seed', 'ddim_eta', 'grad_max_norm', 'n_refine_steps',
                              'refine_t_frac', 'n_future_steps'}
         self.kwargs = {k: v for k, v in kwargs.items() if k not in _policy_only_keys}
@@ -176,6 +178,7 @@ class DiffusionUnetImagePolicy:
             'n_groups': n_groups,
             'k_nearest': k_nearest,
             'cond_predict_scale': cond_predict_scale,
+            'no_image_obs': self.no_image_obs,
         }
 
         # seeded RNG for reproducible noise sampling (pattern from diffusion_core.py)
@@ -195,6 +198,7 @@ class DiffusionUnetImagePolicy:
         for k in ('horizon', 'n_action_steps', 'n_obs_steps',
                   'num_inference_steps', 'k_nearest'):
             arch_hp.pop(k, None)
+        no_image_obs = bool(arch_hp.get('no_image_obs', False))
 
         noise_scheduler = DDPMScheduler(
             num_train_timesteps=eval_cfg.num_train_timesteps,
@@ -217,8 +221,11 @@ class DiffusionUnetImagePolicy:
         # static_map gets EDT channel; movable_map is 3-ch segmented (matches dataset config)
         static_n_ch, movable_n_ch = 2, 3
 
-        observation_space = gym.spaces.Box(low=0, high=255, shape=(C, H, W), dtype=np.uint8)
-        rgb_backbone = ResNet18_mod(observation_space=observation_space)
+        if no_image_obs:
+            rgb_backbone = None
+        else:
+            observation_space = gym.spaces.Box(low=0, high=255, shape=(C, H, W), dtype=np.uint8)
+            rgb_backbone = ResNet18_mod(observation_space=observation_space)
         obs_encoder = WorkspaceObsEncoder(
             rgb_model=rgb_backbone,
             rgb_feat_dim=64,
@@ -232,6 +239,7 @@ class DiffusionUnetImagePolicy:
             output_dim=512,
             static_map_n_channels=static_n_ch,
             movable_map_n_channels=movable_n_ch,
+            no_image_obs=no_image_obs,
         )
 
         policy = cls(
@@ -391,27 +399,29 @@ class DiffusionUnetImagePolicy:
                             movable_map: torch.Tensor,
                             box_mask: torch.Tensor,
                             skill_token: torch.Tensor,
-                            image: torch.Tensor,
+                            image: torch.Tensor = None,
                             use_ema: bool = True,
                             generator=None,
                             # guidance params
                             apply_guidance: bool = False,
                             **_ignored,
                             ):
-        # WorkspaceObsEncoder always reads obs_dict['image']
-        if image is None:
+        if not self.no_image_obs and image is None:
             raise ValueError(
-                "DiffusionPolicy.sample_future_poses requires `image`. "
-                "Capture RGB via obs_builder.append_to_buffer(rgb_image=...) and pass "
+                "DiffusionPolicy.sample_future_poses requires `image` unless "
+                "the policy was trained with no_image_obs=True. Capture RGB via "
+                "obs_builder.append_to_buffer(rgb_image=...) and pass "
                 "image=obs['image'] from the test env."
             )
 
         # static_map and movable_map are binary inputs so no norm
-        # only image + goal_pose still need norm
-        npart = self.normalizer.normalize({'goal_pose': goal_pose, 'image': image})
+        # only image + goal_pose still need norm (image only when used)
+        to_norm = {'goal_pose': goal_pose}
+        if not self.no_image_obs:
+            to_norm['image'] = image
+        npart = self.normalizer.normalize(to_norm)
 
         nobs = {
-            'image': npart['image'],
             'robot_traj': robot_history_norm,  # (B, To, 4) pre-normalized
             'target_traj': target_history_norm,  # (B, To, 2) pre-normalized
             'goal_pose': npart['goal_pose'],
@@ -421,8 +431,10 @@ class DiffusionUnetImagePolicy:
             'box_mask': box_mask,
             'skill_token': skill_token,
         }
+        if not self.no_image_obs:
+            nobs['image'] = npart['image']
 
-        B = image.shape[0]
+        B = robot_history_norm.shape[0]
         T = self.horizon
         Da = self.action_dim
         Do = self.obs_feature_dim

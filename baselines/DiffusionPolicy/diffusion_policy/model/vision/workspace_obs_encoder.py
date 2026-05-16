@@ -63,14 +63,18 @@ class WorkspaceObsEncoder(ModuleAttrMixin):
                  movable_map_n_channels=3,
                  box_mixer_dim=128,
                  box_mixer_depth=2,
-                 box_mixer_dropout=0.1):
+                 box_mixer_dropout=0.1,
+                 no_image_obs=False):
         super().__init__()
 
         self.n_obs_steps = n_obs_steps
         self.k_nearest = k_nearest
         self._output_dim = output_dim
+        self.no_image_obs = bool(no_image_obs)
 
-        self.rgb_model = rgb_model
+        # rgb_model is intentionally unset when no_image_obs so the ResNet
+        # is excluded from the parameter count and DDP graph
+        self.rgb_model = None if self.no_image_obs else rgb_model
         self.static_map_enc = OccMapEncoder(map_h, map_w,
                                             in_channels=static_map_n_channels,
                                             out_dim=map_feat_dim)
@@ -79,7 +83,7 @@ class WorkspaceObsEncoder(ModuleAttrMixin):
                                              out_dim=map_feat_dim)
         self.skill_embed = nn.Embedding(n_skills, skill_embed_dim)
 
-        # per-box MLP + MLP-mixer for encoding nearby boxes 
+        # per-box MLP + MLP-mixer for encoding nearby boxes
         # then masked mean pool before joining the concat
         self.box_mixer = BoxPoseMixerEncoder(
             box_pose_dim=n_obs_steps * 2,
@@ -90,8 +94,9 @@ class WorkspaceObsEncoder(ModuleAttrMixin):
         )
 
         # flat feature sizes per modality
+        rgb_flat = 0 if self.no_image_obs else (n_obs_steps * rgb_feat_dim)
         total_flat = (
-            n_obs_steps * rgb_feat_dim  # rgb
+            rgb_flat  # rgb (0 when no_image_obs)
             + n_obs_steps * 4  # robot_traj
             + n_obs_steps * 2  # target_traj
             + 2  # goal_pose
@@ -126,14 +131,15 @@ class WorkspaceObsEncoder(ModuleAttrMixin):
 
         Returns (B, output_dim) float tensor.
         """
-        B = obs_dict['image'].shape[0]
+        B = obs_dict['robot_traj'].shape[0]
         feats = []
 
-        # RGB image: per-frame backbone, then flatten over time
-        img = obs_dict['image']
-        img_flat = img.reshape(B * self.n_obs_steps, *img.shape[2:])
-        rgb_feat = self.rgb_model(img_flat.float())
-        feats.append(rgb_feat.reshape(B, -1))  # (B, To*F)
+        if not self.no_image_obs:
+            # RGB image: per-frame backbone, then flatten over time
+            img = obs_dict['image']
+            img_flat = img.reshape(B * self.n_obs_steps, *img.shape[2:])
+            rgb_feat = self.rgb_model(img_flat.float())
+            feats.append(rgb_feat.reshape(B, -1))  # (B, To*F)
 
         # robot pose, flattened
         feats.append(obs_dict['robot_traj'].reshape(B, -1))  # (B, To*4)

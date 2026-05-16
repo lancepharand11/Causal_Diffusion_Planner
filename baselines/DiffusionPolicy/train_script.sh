@@ -1,10 +1,10 @@
 #!/bin/bash
 #SBATCH --job-name=diffusion_policy_baseline
 #SBATCH --nodes=1
-#SBATCH --tasks-per-node=4
-#SBATCH --gres=gpu:4
-#SBATCH --cpus-per-task=12
-#SBATCH --mem=128G
+#SBATCH --tasks-per-node=2
+#SBATCH --gres=gpu:2
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=96G
 #SBATCH --time=48:00:00
 #SBATCH --mail-user=l2pharan@uwaterloo.ca
 #SBATCH --mail-type=ALL
@@ -47,7 +47,7 @@ pip install --no-index -r trajectory_planner/requirements.txt
 
 # transfer data to the compute node's local storage, recommended from alliance docs
 # ! IMP: zarr must have next_push_goal precomputed -> run preprocess_next_push_goal.py once
-DATA_SRC="/home/lancep11/projects/aip-sl2smith/lancep11/Causal_Diffusion_Planner/data/training_episodes/combined_final_500.zarr"
+DATA_SRC="/home/lancep11/projects/aip-sl2smith/lancep11/training_Causal_Planner/data/training_episodes/combined_final_500.zarr"
 DATA_DST="$SLURM_TMPDIR/replay.zarr"
 rsync -a "$DATA_SRC/" "$DATA_DST/"
 EOF
@@ -88,6 +88,7 @@ srun python3 -u "$TRAIN_SCRIPT" \
     --log_dir "$RUN_DIR" \
     --ckpt_dir "$CKPT_DIR" \
     --train_DDP \
+    --no_image_obs \
     --pin_memory
 
 echo "Done"

@@ -1,6 +1,5 @@
 import math
 import torch
-import torch.distributed as dist
 import copy
 import numpy as np
 import pygame
@@ -70,30 +69,24 @@ class Dataset(torch.utils.data.Dataset):
                  morph_aug_prob=0.4,
                  morph_aug_kernel=3,
                  pose_jitter_xy_std=0.0,
-                 pose_jitter_angle_std=0.0):
+                 pose_jitter_angle_std=0.0,
+                 no_image_obs=False):
 
         super().__init__()
         self.n_obs = n_obs
         self.k_nearest = k_nearest
+        self.no_image_obs = bool(no_image_obs)
 
         zarr_keys = [
-            'rgb', 'all_poses', 'box_placed', 'target_box_idx',
+            'all_poses', 'box_placed', 'target_box_idx',
             'goal_box_position', 'skill_label',
             'static_map', 'movable_map',
             'next_push_goal',
         ]
-
-        # stagger by rank so rank 0 finishes its open before others start
-        if dist.is_available() and dist.is_initialized():
-            r = dist.get_rank()
-            if r == 0:
-                self.replay_buffer = ReplayBuffer.copy_from_path(zarr_path, keys=zarr_keys)
-            dist.barrier()
-            if r != 0:
-                self.replay_buffer = ReplayBuffer.copy_from_path(zarr_path, keys=zarr_keys)
-            dist.barrier()
-        else:
-            self.replay_buffer = ReplayBuffer.copy_from_path(zarr_path, keys=zarr_keys)
+        if not self.no_image_obs:
+            zarr_keys.insert(0, 'rgb')
+        self.replay_buffer = ReplayBuffer.copy_from_path(
+            zarr_path, keys=zarr_keys)
 
         # geometry for on-the-fly segmented movable map + EDT
         self.robot_body_polys = (
@@ -324,7 +317,8 @@ class Dataset(torch.utils.data.Dataset):
             'goal_pose': goal_pose_arr,
             'movable_positions': movable_pos_arr,
         }, last_n_dims=1, mode=mode, **kwargs)
-        normalizer['image'] = get_image_range_normalizer()
+        if not self.no_image_obs:
+            normalizer['image'] = get_image_range_normalizer()
         # action shares stats with robot_traj -> alias rather than re-fit
         normalizer.params_dict['action'] = normalizer.params_dict['robot_traj']
         return normalizer
@@ -335,7 +329,6 @@ class Dataset(torch.utils.data.Dataset):
     def _sample_to_data(self, sample: dict) -> dict:
         obs_step = self.n_obs - 1
 
-        rgb = sample['rgb'].astype(np.float32)  # (T, H, W, C)
         all_poses = sample['all_poses'].astype(np.float32)  # (T, N_objs, 3)
         box_placed = sample['box_placed']  # (T, max_boxes)
         target_idx_arr = sample['target_box_idx']  # (T,)
@@ -344,8 +337,10 @@ class Dataset(torch.utils.data.Dataset):
         static_map_raw = sample['static_map'].astype(np.float32)  # (T, H, W)
         movable_map_raw = sample['movable_map'].astype(np.float32)  # (T, H, W)
 
-        # RGB: (T, C, H, W), normalised to [0, 1]
-        image = rearrange(rgb / 255.0, "t h w c -> t c h w")
+        if not self.no_image_obs:
+            rgb = sample['rgb'].astype(np.float32)  # (T, H, W, C)
+            # RGB: (T, C, H, W), normalised to [0, 1]
+            image = rearrange(rgb / 255.0, "t h w c -> t c h w")
 
         # Robot traj: (T, 4) [x, y, sin(theta), cos(theta)] in world frame
         robot_xy = all_poses[:, 0, :2]
@@ -413,20 +408,19 @@ class Dataset(torch.utils.data.Dataset):
             if col >= 0:
                 mov_xy[ki] = all_poses[:obs_step + 1, col, :2]
 
-        return {
-            'obs': {
-                'image': image,  # (T, C, H, W)
-                'robot_traj': robot_4d,  # (T, 4)
-                'target_traj': target_hist,  # (n_obs, 2)
-                'goal_pose': goal_xy, # (2,)
-                'static_map': static_map,  # (2, H, W) or (1, H, W)
-                'movable_map': movable_map,  # (3, H, W) or (1, H, W)
-                'movable_positions': mov_xy,  # (K, n_obs, 2)
-                'box_mask': box_mask,  # (K,)
-                'skill_token': skill_token,  # scalar int64
-            },
-            'action': robot_4d
+        obs = {
+            'robot_traj': robot_4d,  # (T, 4)
+            'target_traj': target_hist,  # (n_obs, 2)
+            'goal_pose': goal_xy, # (2,)
+            'static_map': static_map,  # (2, H, W) or (1, H, W)
+            'movable_map': movable_map,  # (3, H, W) or (1, H, W)
+            'movable_positions': mov_xy,  # (K, n_obs, 2)
+            'box_mask': box_mask,  # (K,)
+            'skill_token': skill_token,  # scalar int64
         }
+        if not self.no_image_obs:
+            obs['image'] = image  # (T, C, H, W)
+        return {'obs': obs, 'action': robot_4d}
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         sample = self.sampler.sample_sequence(idx)
