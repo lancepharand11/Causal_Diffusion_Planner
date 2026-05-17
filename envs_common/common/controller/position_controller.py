@@ -20,7 +20,8 @@ class PositionController:
     """
     def __init__(self, map_width, map_height, obs_dt=0.5, max_lin_velo=0.13, max_ang_velo=2.7,
                  max_lin_accel=0.18, max_ang_accel=5.0,
-                 Kp_pos=1.0, Kp_heading=2.0, arrival_thresh=0.01, heading_thresh=0.05):
+                 Kp_pos=1.0, Kp_heading=2.0, arrival_thresh=0.01, heading_thresh=0.05,
+                 Ki_x=0.0, Ki_y=0.0, Ki_theta=0.0, int_clamp_xy=0.5, int_clamp_theta=0.5):
         self.map_width = map_width
         self.map_height = map_height
         self.obs_dt = float(obs_dt)
@@ -49,11 +50,31 @@ class PositionController:
         self.Kx = 1.5
         self.Ktheta = 3
 
+        # ! integral gains for Kanayama -> address steady-state drift along/across-track
+        # and residual heading bias. default 0.0 -> reduces to vanilla Kanayama.
+        self.Ki_x = float(Ki_x)
+        self.Ki_y = float(Ki_y)
+        self.Ki_theta = float(Ki_theta)
+        # ! IMP: anti-windup clamps on the integrator state (m*s, m*s, rad*s).
+        # bounds the accumulated error so a sustained saturation doesn't pile up
+        # integral that then overshoots once the error sign flips.
+        self.int_clamp_xy = float(int_clamp_xy)
+        self.int_clamp_theta = float(int_clamp_theta)
+        # integrator state -> see reset()
+        self._int_e_x = 0.0
+        self._int_e_y = 0.0
+        self._int_e_theta = 0.0
+
     def reset(self):
-        """Zero slew state. Call when starting a new plan / re-planning"""
+        """Zero slew + integrator state. Call when starting a new plan / re-planning"""
         self._prev_v = 0.0
         self._prev_w = 0.0
         self._path_progress_idx = 0
+        # ! flush integrators on replan -> stale accumulated error from the prev
+        # plan would otherwise bias the first few ticks of the new plan
+        self._int_e_x = 0.0
+        self._int_e_y = 0.0
+        self._int_e_theta = 0.0
 
     def convert_waypoints(self, robot_current_pose, robot_future_traj):
         """
@@ -164,9 +185,20 @@ class PositionController:
         v_floor = 0.05
         v_gain = max(v_ref, v_floor) if v_ref >= 0 else min(v_ref, -v_floor)
 
-        # Kanayama control law
-        v = v_ref * np.cos(e_theta) + self.Kx * e_x
-        w = w_ref + v_gain * (self.Ky * e_y + self.Ktheta * np.sin(e_theta))
+        # ! accumulate integral state w/ anti-windup clamp -> trapezoidal-ish via dt
+        self._int_e_x = float(np.clip(self._int_e_x + e_x * dt,
+                                      -self.int_clamp_xy, self.int_clamp_xy))
+        self._int_e_y = float(np.clip(self._int_e_y + e_y * dt,
+                                      -self.int_clamp_xy, self.int_clamp_xy))
+        self._int_e_theta = float(np.clip(self._int_e_theta + e_theta * dt,
+                                          -self.int_clamp_theta, self.int_clamp_theta))
+
+        # Kanayama control law w/ integral terms (P -> PI)
+        v = v_ref * np.cos(e_theta) + self.Kx * e_x + self.Ki_x * self._int_e_x
+        w = (w_ref
+             + v_gain * (self.Ky * e_y + self.Ktheta * np.sin(e_theta))
+             + self.Ki_y * self._int_e_y
+             + self.Ki_theta * self._int_e_theta)
 
         # magnitude clip w/ kinematic brake so v can decelerate to 0 by path end under the accel limit
         v_brake = float(np.sqrt(2.0 * self.max_lin_accel * max(dist_to_end, 0.0)))
