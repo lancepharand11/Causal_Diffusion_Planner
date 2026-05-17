@@ -21,7 +21,7 @@ class PositionController:
     def __init__(self, map_width, map_height, obs_dt=0.5, max_lin_velo=0.13, max_ang_velo=2.7,
                  max_lin_accel=0.18, max_ang_accel=5.0,
                  Kp_pos=1.0, Kp_heading=2.0, arrival_thresh=0.01, heading_thresh=0.05,
-                 Ki_x=0.0, Ki_y=0.0, Ki_theta=0.0, int_clamp_xy=0.5, int_clamp_theta=0.5):
+                 Ki_x=0.2, Ki_y=0.2, Ki_theta=0.1, int_clamp_xy=0.5, int_clamp_theta=0.5):
         self.map_width = map_width
         self.map_height = map_height
         self.obs_dt = float(obs_dt)
@@ -46,9 +46,9 @@ class PositionController:
         self._path_progress_idx = 0
 
         # ! tuned, don't touch
-        self.Ky = 8
-        self.Kx = 1.5
-        self.Ktheta = 3
+        self.Ky = 0.5 # 9
+        self.Kx = 0.5 # 1.2
+        self.Ktheta = 1.0 #6
 
         # ! integral gains for Kanayama -> address steady-state drift along/across-track
         # and residual heading bias. default 0.0 -> reduces to vanilla Kanayama.

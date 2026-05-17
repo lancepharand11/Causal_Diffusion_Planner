@@ -30,7 +30,7 @@ def solve_with_lkh(
     """
     import lkh  # local import so the rest of the package works without it
 
-    binary = lkh_executable or shutil.which("LKH")
+    binary = lkh_executable or shutil.which("lkh")
     if binary is None:
         raise FileNotFoundError(
             "LKH binary not found. Install LKH and ensure it is on PATH, "
