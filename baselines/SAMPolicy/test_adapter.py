@@ -46,7 +46,10 @@ class SAMTestAdapter:
         self.local_map_width = occ["local_map_width"]
         self.local_map_pixel_width = occ["local_map_pixel_width"]
         self.local_map_pixels_per_meter = self.local_map_pixel_width / self.local_map_width
-        self.num_channels = 4
+        # OLD: 4-channel obs (seg, robot-disk, SPFA-from-robot, SPFA-to-goal).
+        # ch4 (SPFA from current target box) added to give the policy an
+        # explicit robot<->target-box distance signal. MUST match BoxPushSAMEnv.
+        self.num_channels = 5
 
         sam = sam_cfg.get("sam", {})
         self.t_max_per_action = sam.get("t_max_per_action", 50)
@@ -323,8 +326,9 @@ class SAMTestAdapter:
 
     def build_obs(self):
         """
-        Stack (H, W, 4) uint8 -> SAM's CNN input.
-        # ch0: seg-map  # ch1: robot-disk  # ch2: SPFA from robot  # ch3: SPFA to current goal
+        Stack (H, W, 5) uint8 -> SAM's CNN input. Must match BoxPushSAMEnv._build_obs.
+        # ch0: seg-map  # ch1: robot-disk  # ch2: SPFA from robot
+        # ch3: SPFA to current goal  # ch4: SPFA from current target box
         """
         env = self.env
         sz = self.local_map_pixel_width
@@ -356,6 +360,18 @@ class SAMTestAdapter:
         spfa_goal_local = self._get_local_map_global(self._cached_spfa_goal, (rx, ry), ra, order=1)
         spfa_goal_local -= spfa_goal_local.min()
         obs[..., 3] = np.clip(spfa_goal_local * 255, 0, 255).astype(np.uint8)
+
+        # ch4: SPFA from current target box to every cell
+        if env.current_box_idx is None:
+            spfa_target = np.ones((self._global_h, self._global_w), dtype=np.float32)
+        else:
+            bx, by = env.box_bodies[env.current_box_idx].position
+            tsi, tsj = self._world_to_global_pixel(bx, by)
+            tsi, tsj = self._snap_to_free(tsi, tsj)  # box pixel usually sits in obstacle
+            spfa_target = self._spfa_distance(tsi, tsj)
+        spfa_target_local = self._get_local_map_global(spfa_target, (rx, ry), ra, order=1)
+        spfa_target_local -= spfa_target_local.min()
+        obs[..., 4] = np.clip(spfa_target_local * 255, 0, 255).astype(np.uint8)
 
         return obs
 
@@ -428,10 +444,18 @@ class SAMTestAdapter:
 
         max_frames = self.t_max_per_action * (len(path) - 1)
 
+        # no-progress watchdog
+        NO_PROGRESS_FRAMES = 100
+        NO_PROGRESS_MIN_DELTA = 0.05  # m
+        leg_stalled = False
+
         for wp_idx in range(1, len(path)):
             wp_x, wp_y, _ = path[wp_idx]
             is_last = (wp_idx == len(path) - 1)
             leg_sign = move_sign if is_last else 1.0
+
+            last_progress_dist = float("inf")
+            frames_since_progress = 0
 
             while frames < max_frames:
                 rx, ry = env._robot.position
@@ -440,6 +464,19 @@ class SAMTestAdapter:
                 dy = wp_y - ry
                 dist = math.hypot(dx, dy)
                 if dist < self.waypoint_moving_threshold:
+                    break
+
+                # no-progress check: must close gap by >= NO_PROGRESS_MIN_DELTA
+                # to count as progress; otherwise increment stall counter
+                if dist < last_progress_dist - NO_PROGRESS_MIN_DELTA:
+                    last_progress_dist = dist
+                    frames_since_progress = 0
+                else:
+                    frames_since_progress += 1
+                if frames_since_progress >= NO_PROGRESS_FRAMES:
+                    print(f"  [no-progress watchdog] leg {wp_idx}/{len(path)-1} "
+                          f"bailed after {frames_since_progress} frames at dist={dist:.3f}m")
+                    leg_stalled = True
                     break
 
                 # for reverse legs, aim the *back* of the robot at the waypoint
@@ -484,7 +521,7 @@ class SAMTestAdapter:
                     terminated = True
                     break
 
-            if terminated or frames >= max_frames:
+            if terminated or frames >= max_frames or leg_stalled:
                 break
 
         # ! defensive: SAMPositionController can return paths where every

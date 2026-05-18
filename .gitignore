@@ -23,6 +23,8 @@ benchnpin/baselines/box_delivery/sac/checkpoint/
 benchnpin/baselines/box_delivery/sac/models/
 benchnpin/baselines/box_delivery/sac/vector_logs/
 
+/eval_results
+
 /plots
 
 /model_checkpoints

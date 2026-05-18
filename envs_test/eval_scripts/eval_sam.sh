@@ -1,12 +1,11 @@
 #!/bin/bash
-# Eval SAM baseline across (env x tolerance) on killarney.
 #SBATCH --job-name=eval_sam
 #SBATCH --nodes=1
 #SBATCH --tasks-per-node=1
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task=8
+#SBATCH --cpus-per-task=6
 #SBATCH --mem=32G
-#SBATCH --time=24:00:00
+#SBATCH --time=120:00:00
 #SBATCH --mail-user=l2pharan@uwaterloo.ca
 #SBATCH --mail-type=ALL
 
@@ -38,15 +37,12 @@ pip check || echo "WARN: pip check reported issues"
 
 export PYTHONPATH="$REPO_ROOT:$PYTHONPATH"
 
-# ===== fill these in =====
-# TODO/IMP: path to the SAM checkpoint (.pt). e.g.:
-#   baselines/SAMPolicy/checkpoint/3562557/model-sam_model55000.pt
-CKPT=""
-# TODO/IMP: 4 equally-spaced tolerance values (min..max, meters)
-TOLERANCES=(0.01 0.02 0.03 0.04)
-# =========================
+# ! update this
+CKPT="baselines/SAMPolicy/checkpoint/3626589/model-sam_model150000.pt"
 
-N_EPISODES=75
+TOLERANCES=(0.01 0.02 0.04)
+
+N_EPISODES=50
 SEED=42
 
 EVAL_ROOT="$SCRATCH/eval/sam/${SLURM_JOB_ID}"

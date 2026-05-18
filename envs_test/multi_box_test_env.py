@@ -1034,9 +1034,8 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
 
     occ_cfg = cfg["occ"]
     needs_full_obs = (model_type != "compdiffuser")
-    # DP is trained on world-frame robot / target / movable trajectories
-    # the trajectory planner baselines train on robot-frame
-    # ObsBuilder.to_robot_frame switches between
+
+    # DP is now trained on robot-frame trajectories too, so all full-obs planners use robot-frame
     obs_builder = ObsBuilder(
         occ_size=occ_cfg["local_map_pixel_width"],
         local_map_width=occ_cfg["local_map_width"],
@@ -1046,7 +1045,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         robot_radius=cfg["robot"]["bumper_width"] / 2,
         # Required for the 3-channel segmented movable map [robot, target_box, goal_slot]
         goal_half_extent=cfg["box"]["length"] / 2.0,
-        to_robot_frame=(not is_dp) if needs_full_obs else False,
+        to_robot_frame=needs_full_obs,
     )
     k_nearest = policy.k_nearest if needs_full_obs else 0
 
@@ -1158,9 +1157,12 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
             snapshots.append(snap)
             recorder.log_box_placement(static_map_after=snap.static_map)
 
-    # robot-centric RGB crop is only needed for Diffusion Policy -> otherwise skip render
+    # robot-centric RGB crop is only needed when DP was trained WITH the RGB ResNet.
+    # Gating on policy.no_image_obs too lets a no_image_obs=True checkpoint run on
+    # headless SLURM nodes (no renderer, no SDL display) without a crash here.
+    dp_needs_rgb = is_dp and not getattr(policy, 'no_image_obs', False)
     def _capture_rgb():
-        return env.get_local_rgb() if is_dp else None
+        return env.get_local_rgb() if dp_needs_rgb else None
 
     for ep in range(n_episodes):
         env.reset(seed=seed + ep)
@@ -1336,8 +1338,20 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                     device=device,
                 )
 
-                # robot_history / target_history / movable_positions are in the obs-step robot frame
-                # goal_pose / target_pose / robot_pose stay in world frame
+                # robot_history / target_history / movable_positions are in the obs-step robot frame.
+                # For trajectory_planner baselines goal_pose / target_pose / robot_pose stay
+                # in world frame (rotated internally). DP doesn't consume target_pose/robot_pose
+                # at all, but it does use goal_pose -> rotate it into the obs-step robot frame
+                # so it matches what the policy's normalizer was fit on.
+                if is_dp:
+                    anchor_xy_np = obs['robot_pose'][0, :2].detach().cpu().numpy()
+                    anchor_theta_np = float(obs['robot_pose'][0, 2].item())
+                    goal_world_np = obs['goal_pose'][0].detach().cpu().numpy()
+                    goal_rf_np = ObsBuilder._rotate_xy_to_robot_frame(
+                        goal_world_np, anchor_xy_np, anchor_theta_np)
+                    obs['goal_pose'] = (torch.from_numpy(goal_rf_np)
+                                        .unsqueeze(0)
+                                        .to(obs['goal_pose'].device))
                 norm = policy.normalizer.normalize({
                     'robot_traj': obs['robot_history'],
                     'target_traj': obs['target_history'],
@@ -1382,7 +1396,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                         movable_map=obs['movable_map'],
                         box_mask=obs['box_mask'],
                         skill_token=obs['skill_token'],
-                        image=obs['image'],
+                        image=obs.get('image'),  # None when policy.no_image_obs=True
                         apply_guidance=apply_guidance,
                         generator=gen_main,
                     )
@@ -1404,23 +1418,20 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                 if recorder is not None:
                     recorder.log_inference_ms((time.perf_counter() - _t0_inf) * 1000.0)
 
-                # unnormalize traj -> DP is trained world-frame so output is already world
-                # interleave / sequential are robot-frame so rotate back to world
+                # unnormalize traj -> all full-obs planners (DP, interleave, sequential)
+                # now output robot-frame trajectories; rotate back to world
                 robot_future_unnorm = policy.normalizer.unnormalize(
                     {'robot_traj': robot_future}
                 )['robot_traj']  # (1, Tp, 4)
+                anchor_xy = obs['robot_pose'][0, :2]
+                anchor_theta = obs['robot_pose'][0, 2]
+                robot_future_world = CausalTrajDecoder.from_robot_frame_4d(
+                    robot_future_unnorm, anchor_xy, anchor_theta)
                 if is_dp:
-                    # DP denoises the full horizon -> receding-horizon deployment executes
-                    # action_pred[To-1 : To-1+Ta] -> drop the past-aligned slots and
-                    # the trailing prediction beyond n_action_steps
                     start = policy.n_obs_steps - 1
                     end = start + policy.n_action_steps
-                    future_np = robot_future_unnorm[0, start:end].detach().cpu().numpy()
+                    future_np = robot_future_world[0, start:end].detach().cpu().numpy()
                 else:
-                    anchor_xy = obs['robot_pose'][0, :2]
-                    anchor_theta = obs['robot_pose'][0, 2]
-                    robot_future_world = CausalTrajDecoder.from_robot_frame_4d(
-                        robot_future_unnorm, anchor_xy, anchor_theta)
                     future_np = robot_future_world[0].detach().cpu().numpy()
 
                 # debug-only no-guidance reference (not executed)
@@ -1792,6 +1803,20 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
         success = False
         plan_step = 0
 
+        # stuck-detector -> if argmax keeps picking a pixel within
+        # waypoint_moving_threshold of the robot, drive_path returns
+        # near-zero displacement and the obs barely changes; with eps=0
+        # the policy locks onto the same pixel and burns plan_step until
+        # max_plan_steps -> "freeze + timeout". Track per-plan-step
+        # displacement; after STUCK_K consecutive no-move picks, do one
+        # eps-greedy pick to break the loop.
+        STUCK_K = 5
+        STUCK_MIN_MOVE_M = 0.02
+        STUCK_ESCAPE_EPS = 0.5
+        stuck_streak = 0
+        eps_next = 0.0
+        prev_box_idx_for_stuck = None
+
         robot_xy_per_step.clear()
         skill_per_step.clear()
         snapshots.clear()
@@ -1834,10 +1859,21 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
             else:
                 env.current_skill = "NavigateTo"
 
+            # reset stuck tracking on box-assignment change
+            if current_box_idx != prev_box_idx_for_stuck:
+                stuck_streak = 0
+                eps_next = 0.0
+            prev_box_idx_for_stuck = current_box_idx
+
+            # capture pre-action robot pose for stuck-detector
+            rx_pre, ry_pre = env._robot.position.x, env._robot.position.y
+
             # SAM action: build obs -> argmax -> SPFA-routed path via SAMPositionController
             obs = adapter.build_obs()
             _t0_inf = time.perf_counter()
-            action_idx, _ = policy.step(obs, exploration_eps=0.0)
+            
+            action_idx, _ = policy.step(obs, exploration_eps=eps_next)
+            eps_next = 0.0  # one-shot escape, fall back to greedy next pick
             if recorder is not None:
                 recorder.log_inference_ms((time.perf_counter() - _t0_inf) * 1000.0)
 
@@ -1873,6 +1909,20 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
                     render_fps=env.render_fps,
                     step_callback=_capture_step,
                 )
+
+            # stuck-detector update -> measure displacement this plan_step.
+            # 'stay' (action_idx==0) is a deliberate no-op and doesn't count.
+            rx_post, ry_post = env._robot.position.x, env._robot.position.y
+            moved_m = math.hypot(rx_post - rx_pre, ry_post - ry_pre)
+            if action_idx != 0 and moved_m < STUCK_MIN_MOVE_M:
+                stuck_streak += 1
+            else:
+                stuck_streak = 0
+            if stuck_streak >= STUCK_K:
+                print(f"  [stuck-detector] {stuck_streak} consecutive no-move "
+                      f"picks for box_{current_box_idx} -> eps={STUCK_ESCAPE_EPS} next pick")
+                eps_next = STUCK_ESCAPE_EPS
+                stuck_streak = 0  # one-shot bump, re-arm streak after
 
             # placement is auto-marked inside env.step() (via check_box_at_goal)
             # -> just check env state here for completion / discard

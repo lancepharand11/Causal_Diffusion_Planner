@@ -102,7 +102,7 @@ def main():
                         help="Total prediction horizon (obs + action steps)")
     parser.add_argument("--n_obs_steps", type=int, default=4)
     parser.add_argument("--n_action_steps", type=int, default=8)
-    parser.add_argument("--num_inference_steps", type=int, default=100)
+    parser.add_argument("--num_inference_steps", type=int, default=200)
 
     # model
     parser.add_argument("--obs_as_global_cond", action="store_true", default=True)

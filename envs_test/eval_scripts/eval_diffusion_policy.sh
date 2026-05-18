@@ -1,12 +1,11 @@
 #!/bin/bash
-# Eval Diffusion Policy across (env x tolerance) on killarney.
 #SBATCH --job-name=eval_dp
 #SBATCH --nodes=1
 #SBATCH --tasks-per-node=1
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=48G
-#SBATCH --time=24:00:00
+#SBATCH --time=72:00:00
 #SBATCH --mail-user=l2pharan@uwaterloo.ca
 #SBATCH --mail-type=ALL
 
@@ -38,15 +37,11 @@ pip check || echo "WARN: pip check reported issues"
 
 export PYTHONPATH="$REPO_ROOT:$PYTHONPATH"
 
-# ===== fill these in =====
-# TODO/IMP: path to the Diffusion Policy checkpoint (.pt). e.g.:
-#   baselines/DiffusionPolicy/checkpoints/20260513-1106/epoch_0040.pt
-CKPT=""
-# TODO/IMP: 4 equally-spaced tolerance values (min..max, meters)
-TOLERANCES=(0.01 0.02 0.03 0.04)
-# =========================
+# ! update these
+CKPT="baselines/DiffusionPolicy/checkpoints_diffusion_policy/20260518-0122_no_resnet/epoch_0080.pt"
+TOLERANCES=(0.01 0.02 0.04)
 
-N_EPISODES=75
+N_EPISODES=50
 SEED=42
 
 EVAL_ROOT="$SCRATCH/eval/diffusion_policy/${SLURM_JOB_ID}"

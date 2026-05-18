@@ -77,7 +77,7 @@ if __name__ == "__main__":
      python envs_test/cluster_delivery_env.py --model_type interleave \
                         --ckpt_path multi_box_planner_ckpts/20260512-1130_4_ddim_int_seq/epoch_0080.pt \
                         --apply_guidance \
-                        --guidance_method dps \
+                        --guidance_method mpgd \
                         --assignment tsp \
                         --debug_plot_no_guidance \
                         --goal_tolerance 0.01 \
@@ -134,16 +134,16 @@ if __name__ == "__main__":
 
     """
     python envs_test/cluster_delivery_env.py --model_type sam \
-                        --ckpt_path baselines/SAMPolicy/checkpoint/3562557/model-sam_model55000.pt \
+                        --ckpt_path baselines/SAMPolicy/checkpoint/3626589/model-sam_model150000.pt \
                         --goal_tolerance 0.04 \
                         --render \
-                        --seed 12
+                        --seed 42
     """
 
 
     """
     python envs_test/cluster_delivery_env.py --model_type "Diffusion Policy" \
-                        --ckpt_path baselines/DiffusionPolicy/checkpoints/20260513-1106/epoch_0040.pt \
+                        --ckpt_path baselines/DiffusionPolicy/checkpoints_diffusion_policy/20260518-0122_no_resnet/epoch_0080.pt \
                         --goal_tolerance 0.04 \
                         --render \
                         --trained_ddp \

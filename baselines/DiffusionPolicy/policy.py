@@ -38,10 +38,10 @@ class EvalConfig:
     n_obs_steps: int = 4
     n_action_steps: int = 8
     obs_as_global_cond: bool = True
-    scheduler_steps: int = 100
+    # scheduler_steps: int = 1000  # ! not used
     scheduler_beta_schedule: str = "squaredcos_cap_v2"
-    num_train_timesteps:  int = 100
-    num_inference_steps: int = 50
+    num_train_timesteps:  int = 1000
+    num_inference_steps: int = 200
     seed: int = 42
     action_dim: int = 4
     k_nearest: int = 3
@@ -66,7 +66,7 @@ class DiffusionUnetImagePolicy:
             rank=None,
             local_rank=None,
             seed: int = 42,
-            no_image_obs: bool = False,
+            no_image_obs: bool = True,
             # parameters passed to scheduler.step
             **kwargs):
         # set device using local rank
@@ -447,8 +447,8 @@ class DiffusionUnetImagePolicy:
         global_cond = None
         if self.obs_as_global_cond:
             global_cond = self._encode_obs(nobs, B)
-            print("global_cond stats:", global_cond.mean().item(), global_cond.std().item(),
-                  global_cond.min().item(), global_cond.max().item())
+            # print("global_cond stats:", global_cond.mean().item(), global_cond.std().item(),
+            #       global_cond.min().item(), global_cond.max().item())
             dtype = global_cond.dtype
             cond_data = torch.zeros(size=(B, T, Da), device=device, dtype=dtype)
             cond_mask = torch.zeros_like(cond_data, dtype=torch.bool)

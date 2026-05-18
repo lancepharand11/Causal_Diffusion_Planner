@@ -67,7 +67,7 @@ class InterleaveEvalConfig(EvalConfig):
     # guidance window. Active for t in [end_t, start_t) under MPGD
     #   -> for DPS only the start gate is used (end_frac is ignored)
     guidance_start_frac: float = 0.14
-    guidance_end_frac: float = 0.04
+    guidance_end_frac: float = 0.0
 
     # user set tuning weights
     c_place: Optional[float] = 0.1  # assym overshoot cost on last box position 

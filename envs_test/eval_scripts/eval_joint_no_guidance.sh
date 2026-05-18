@@ -38,9 +38,9 @@ export PYTHONPATH="$REPO_ROOT:$PYTHONPATH"
 # ! update
 CKPT="multi_box_planner_ckpts/20260513-2237_4_ddim_joint/epoch_0080.pt"
 
-TOLERANCES=(0.01 0.02 0.03 0.04)
+TOLERANCES=(0.01 0.02 0.04)
 
-N_EPISODES=75
+N_EPISODES=50
 SEED=42
 
 EVAL_ROOT="$SCRATCH/eval/joint_no_guidance/${SLURM_JOB_ID}"

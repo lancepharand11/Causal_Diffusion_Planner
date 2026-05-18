@@ -38,11 +38,11 @@ export PYTHONPATH="$REPO_ROOT:$PYTHONPATH"
 # ! update this
 CKPT="multi_box_planner_ckpts/20260512-1130_4_ddim_int_seq/epoch_0080.pt"
 
-TOLERANCES=(0.01 0.02 0.03 0.04)
+TOLERANCES=(0.01 0.02 0.04)
 
 K_TAG="K_5"
 
-N_EPISODES=75
+N_EPISODES=50
 SEED=42
 
 EVAL_ROOT="$SCRATCH/eval/sequential_${K_TAG}_refine/${SLURM_JOB_ID}"

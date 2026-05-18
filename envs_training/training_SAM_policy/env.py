@@ -114,10 +114,12 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
         # DQN n-step target and the PBRS shaping. Smaller value -> finer discounting per meter of robot travel
         self.ministep_size = sam_cfg.get("ministep_size", 0.1)  # m per ministep
 
-        # gym setup 
-        # Obs is (H, W, 4)
+        # gym setup
+        # Added ch4 = SPFA from the current target box to give the policy
+        # an explicit robot<->target-box distance signal.
+        # Obs is (H, W, 5)
         N = self.local_map_pixel_width
-        self.num_channels = 4
+        self.num_channels = 5
         self.action_space = gym.spaces.Box(low=0, high=N * N, shape=(1,), dtype=np.int32)
         self.observation_space = gym.spaces.Box(
             low=0, high=255,
@@ -581,8 +583,9 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
 
     def _build_obs(self):
         """
-        Stack (H, W, 4) uint8 -> SAM's CNN input.
-        # ch0: seg-map  # ch1: robot-disk  # ch2: SPFA from robot  # ch3: SPFA to current goal
+        Stack (H, W, 5) uint8 -> SAM's CNN input.
+        # ch0: seg-map  # ch1: robot-disk  # ch2: SPFA from robot
+        # ch3: SPFA to current goal  # ch4: SPFA from current target box
         """
         sz = self.local_map_pixel_width
         rx, ry = self._robot.position
@@ -613,6 +616,18 @@ class BoxPushSAMEnv(BoxPushTrainingEnv, gym.Env):
         spfa_goal_local = self._get_local_map_global(self._cached_spfa_goal, (rx, ry), ra, order=1)
         spfa_goal_local -= spfa_goal_local.min()
         obs[..., 3] = np.clip(spfa_goal_local * 255, 0, 255).astype(np.uint8)
+
+        # ch4: SPFA from current target box to every cell (= distance from cell to target box)
+        if self.current_box_idx is None:
+            spfa_target = np.ones((self._global_h, self._global_w), dtype=np.float32)
+        else:
+            bx, by = self.box_bodies[self.current_box_idx].position
+            tsi, tsj = self._world_to_global_pixel(bx, by)
+            tsi, tsj = self._snap_to_free(tsi, tsj)  # box pixel usually sits in obstacle
+            spfa_target = self._spfa_distance(tsi, tsj)
+        spfa_target_local = self._get_local_map_global(spfa_target, (rx, ry), ra, order=1)
+        spfa_target_local -= spfa_target_local.min()
+        obs[..., 4] = np.clip(spfa_target_local * 255, 0, 255).astype(np.uint8)
 
         return obs
 

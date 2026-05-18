@@ -39,12 +39,12 @@ class Dataset(torch.utils.data.Dataset):
 
     Output per sample:
         image : (horizon, C, H, W) — robot-centric RGB crop
-        robot_traj : (horizon, 4) — [x, y, sin(theta), cos(th)]
-        target_traj : (n_obs, 2) — target xy over obs window
-        goal_pose : (2,) — next_push_goal at obs_step
+        robot_traj : (horizon, 4) — [x, y, sin(theta), cos(th)] in obs-step robot frame
+        target_traj : (n_obs, 2) — target xy over obs window in obs-step robot frame
+        goal_pose : (2,) — next_push_goal at obs_step, in obs-step robot frame
         static_map : (2, H, W) — [occ, normalized EDT]
         movable_map : (3, H, W) | (1, H, W)  — segmented [robot, target, goal_slot] when geometry given, legacy 1-ch fallback
-        movable_positions : (K, n_obs, 2) — K nearest non-target boxes over obs window
+        movable_positions : (K, n_obs, 2) — K nearest non-target boxes over obs window, in obs-step robot frame
         box_mask : (K,) — bool, True for valid slots
         skill_token : scalar int64 — skill index at obs_step
 
@@ -148,6 +148,21 @@ class Dataset(torch.utils.data.Dataset):
         return val_set
 
     # helpers (ported from trajectory_planner/dataset.py)
+    @staticmethod
+    def _to_robot_frame_xy(world_xy, robot_xy, robot_heading):
+        """
+        Transform world-frame coords into the robot frame at obs_step
+        rotate (world - robot_xy) by R(pi/2 - heading)
+        """
+        theta = np.pi / 2.0 - float(robot_heading)
+        cos_t = np.cos(theta)
+        sin_t = np.sin(theta)
+        rot = np.asarray([[cos_t, -sin_t],
+                          [sin_t,  cos_t]], dtype=np.float32)
+        delta = (np.asarray(world_xy, dtype=np.float32)
+                 - np.asarray(robot_xy, dtype=np.float32))
+        return delta @ rot.T
+
     def _get_valid_episode_mask(self, max_xy_delta: float = 1.0):
         """Filter out corrupted (teleporting) episodes."""
         all_poses = self.replay_buffer['all_poses'][:]  # (N, N_objs, 3)
@@ -279,23 +294,31 @@ class Dataset(torch.utils.data.Dataset):
             target_idx_arr = sample['target_box_idx']
             next_push_goal = sample['next_push_goal'].astype(np.float32)  # (T, 2)
 
-            # robot_4d in world frame
-            robot_xy = all_poses[:, 0, :2]
-            robot_angle = all_poses[:, 0, 2]
-            robot_4d = np.stack([robot_xy[:, 0], robot_xy[:, 1],
-                                 np.sin(robot_angle), np.cos(robot_angle)], axis=-1).astype(np.float32)
+            # robot pose at obs_step -> defines the obs-step robot frame
+            obs_robot_xy = all_poses[obs_step, 0, :2].copy()
+            obs_robot_theta = float(all_poses[obs_step, 0, 2])
+
+            # robot_4d in obs-step robot frame
+            robot_xy_rf = self._to_robot_frame_xy(all_poses[:, 0, :2], obs_robot_xy, obs_robot_theta)
+            robot_angle_rf = all_poses[:, 0, 2] + (np.pi / 2.0 - obs_robot_theta)
+            robot_4d = np.stack([robot_xy_rf[:, 0], robot_xy_rf[:, 1],
+                                 np.sin(robot_angle_rf), np.cos(robot_angle_rf)], axis=-1).astype(np.float32)
             all_robot.append(robot_4d)
 
             target_idx = int(target_idx_arr[obs_step])
             if target_idx >= 0:
                 target_col = target_idx + 1
-                target_xy = all_poses[:obs_step + 1, target_col, :2]
-                if not np.any(np.isnan(target_xy)):
-                    all_target.append(target_xy.astype(np.float32))
+                target_xy_w = all_poses[:obs_step + 1, target_col, :2]
+                if not np.any(np.isnan(target_xy_w)):
+                    target_xy_rf = self._to_robot_frame_xy(target_xy_w, obs_robot_xy, obs_robot_theta)
+                    all_target.append(target_xy_rf.astype(np.float32))
 
             gp = next_push_goal[obs_step].copy()
             if not np.any(np.isnan(gp)):
-                all_goal_pose.append(gp)
+                gp_rf = self._to_robot_frame_xy(
+                    gp[np.newaxis, :], obs_robot_xy, obs_robot_theta
+                )[0].astype(np.float32)
+                all_goal_pose.append(gp_rf)
 
             k_cols = self._get_k_nearest_unplaced(all_poses, box_placed, target_idx, obs_step)
             for ki in range(self.k_nearest):
@@ -303,7 +326,10 @@ class Dataset(torch.utils.data.Dataset):
                 if col >= 0:
                     mov_xy = all_poses[:obs_step + 1, col, :2]
                     if not np.any(np.isnan(mov_xy)):
-                        all_movable_pos.append(mov_xy.astype(np.float32).reshape(-1, 2))
+                        # OLD: movable_positions in world frame
+                        # all_movable_pos.append(mov_xy.astype(np.float32).reshape(-1, 2))
+                        mov_xy_rf = self._to_robot_frame_xy(mov_xy, obs_robot_xy, obs_robot_theta)
+                        all_movable_pos.append(mov_xy_rf.astype(np.float32).reshape(-1, 2))
 
         robot_arr = np.concatenate(all_robot, axis=0)
         target_arr = np.concatenate(all_target, axis=0) if all_target else np.zeros((1, 2), np.float32)
@@ -342,32 +368,44 @@ class Dataset(torch.utils.data.Dataset):
             # RGB: (T, C, H, W), normalised to [0, 1]
             image = rearrange(rgb / 255.0, "t h w c -> t c h w")
 
-        # Robot traj: (T, 4) [x, y, sin(theta), cos(theta)] in world frame
-        robot_xy = all_poses[:, 0, :2]
-        robot_angle = all_poses[:, 0, 2]
-        robot_4d = np.stack([robot_xy[:, 0], robot_xy[:, 1],
-                             np.sin(robot_angle), np.cos(robot_angle)], axis=-1)
+        # Robot pose at obs_step -> origin/heading of the local frame for trajectories below
+        obs_robot_xy = all_poses[obs_step, 0, :2].copy()
+        obs_robot_theta = float(all_poses[obs_step, 0, 2])
+
+        # Robot traj: (T, 4) [x, y, sin(theta), cos(theta)] in obs-step robot frame
+        robot_xy_world = all_poses[:, 0, :2]
+        robot_angle_world = all_poses[:, 0, 2]
+        robot_xy_rf = self._to_robot_frame_xy(robot_xy_world, obs_robot_xy, obs_robot_theta)
+        robot_angle_rf = robot_angle_world + (np.pi / 2.0 - obs_robot_theta)
+        robot_4d = np.stack([robot_xy_rf[:, 0], robot_xy_rf[:, 1],
+                             np.sin(robot_angle_rf), np.cos(robot_angle_rf)], axis=-1).astype(np.float32)
 
         skill_tokens = self._skill_labels_to_tokens(skill_labels)
         skill_token = np.array(skill_tokens[obs_step], dtype=np.int64)
 
-        # Target xy history over obs window: (n_obs, 2)
+        # Target xy history over obs window: (n_obs, 2), in obs-step robot frame
         target_idx = int(target_idx_arr[obs_step])
         if target_idx >= 0:
             target_col = target_idx + 1
-            target_hist = all_poses[:obs_step + 1, target_col, :2].copy()
+            target_hist = self._to_robot_frame_xy(
+                all_poses[:obs_step + 1, target_col, :2], obs_robot_xy, obs_robot_theta
+            ).astype(np.float32)
             target_xy_w = all_poses[obs_step, target_col, :2].astype(np.float32)
             target_angle_w = float(all_poses[obs_step, target_col, 2])
         else:
             target_hist = np.zeros((self.n_obs, 2), dtype=np.float32)
-            target_xy_w = robot_xy[obs_step].astype(np.float32)
+            target_xy_w = obs_robot_xy.astype(np.float32)
             target_angle_w = 0.0
 
         # goal_pose uses next_push_goal so ch1 (target) and ch2 (goal_slot) of the
         # segmented map don't degenerate to the same pixel during NavigateTo
-        goal_xy = next_push_goal[obs_step].copy()
-        if np.any(np.isnan(goal_xy)):
+        goal_xy_w = next_push_goal[obs_step].copy()
+        if np.any(np.isnan(goal_xy_w)):
             goal_xy = np.zeros(2, dtype=np.float32)
+        else:
+            goal_xy = self._to_robot_frame_xy(
+                goal_xy_w[np.newaxis, :], obs_robot_xy, obs_robot_theta
+            )[0].astype(np.float32)
 
         # static_map: (2, H, W) = [occ, normalized EDT]
         occ = static_map_raw[obs_step].astype(np.float32)
@@ -399,6 +437,7 @@ class Dataset(torch.utils.data.Dataset):
             movable_map = movable_map_raw[obs_step][np.newaxis]
 
         # K nearest unplaced non-target boxes over obs window: (K, n_obs, 2)
+        # in obs-step robot frame
         K = self.k_nearest
         k_cols = self._get_k_nearest_unplaced(all_poses, box_placed, target_idx, obs_step)
         mov_xy = np.zeros((K, self.n_obs, 2), dtype=np.float32)
@@ -406,7 +445,9 @@ class Dataset(torch.utils.data.Dataset):
         for ki in range(K):
             col = k_cols[ki]
             if col >= 0:
-                mov_xy[ki] = all_poses[:obs_step + 1, col, :2]
+                mov_xy[ki] = self._to_robot_frame_xy(
+                    all_poses[:obs_step + 1, col, :2], obs_robot_xy, obs_robot_theta
+                )
 
         obs = {
             'robot_traj': robot_4d,  # (T, 4)

@@ -3,9 +3,9 @@
 #SBATCH --nodes=1
 #SBATCH --tasks-per-node=1
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=48G
-#SBATCH --time=48:00:00
+#SBATCH --cpus-per-task=6
+#SBATCH --mem=32G
+#SBATCH --time=120:00:00
 #SBATCH --mail-user=l2pharan@uwaterloo.ca
 #SBATCH --mail-type=ALL
 
@@ -36,9 +36,9 @@ pip check || echo "WARN: pip check reported issues"
 export PYTHONPATH="$REPO_ROOT:$PYTHONPATH"
 
 # ! update this
-CKPT="baselines/CompDiffuser/checkpoints_compdiffuser/20260513-2241_horizon16_ho4/epoch_0130.pt"
+CKPT="baselines/CompDiffuser/checkpoints_compdiffuser/20260513-1136_horizon10_ho4/epoch_0130.pt"
 
-TOLERANCES=(0.01 0.02 0.03 0.04)
+TOLERANCES=(0.04 0.02 0.01)
 
 # CompDiffuser sampling knobs (from cluster_delivery_env.py example).
 # Adjust if you have a better config for the deployed checkpoint.
@@ -48,10 +48,10 @@ TOP_N=10
 PROBE_B_S=4
 CFG_SCALE=2.0
 
-N_EPISODES=75
+N_EPISODES=50
 SEED=42
 
-EVAL_ROOT="$SCRATCH/eval/compdiff_hor16/${SLURM_JOB_ID}"
+EVAL_ROOT="$SCRATCH/eval/compdiff_hor10/${SLURM_JOB_ID}"
 ENV_SCRIPTS=(
     "envs_test/cluster_delivery_env.py"
     "envs_test/pallet_staging_env.py"
