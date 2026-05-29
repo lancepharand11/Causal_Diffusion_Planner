@@ -201,7 +201,7 @@ class PositionController:
              + self.Ki_theta * self._int_e_theta)
 
         # magnitude clip w/ kinematic brake so v can decelerate to 0 by path end under the accel limit
-        v_brake = float(np.sqrt(2.0 * self.max_lin_accel * max(dist_to_end, 0.0)))
+        v_brake = float(np.sqrt(2.0 * 0.3 * self.max_lin_accel * max(dist_to_end, 0.0)))
         v_cap = min(self.max_lin_velo, v_brake)
         # OLD: v = float(np.clip(v, -self.max_lin_velo, self.max_lin_velo))
         v = float(np.clip(v, -v_cap, v_cap))
