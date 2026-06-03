@@ -14,7 +14,9 @@ This repo trains and evaluates a diffusion-based trajectory planner for nonprehe
 ## Robot Demo Videos
 
 [link to dropbox folder, includes both Causal Factorization w/ DPS and Diffusion Policy Demo (8x speed up)](https://www.dropbox.com/scl/fo/ezxq7uwbaeij44ult0618/ABsQK-5lXzg5YQOI3n3EWQ0?rlkey=v3khnixvq7nsu8y4427lvsx8w&st=j2sak4wm&dl=0)
-
+- Our Causal Factorization w/ DPS guidance leads to quicker and more confident box placements by the robot. In the non-guidance Diffusion Policy, the robot takes longer to recognize that a box has been placed and when to retreat. Our guidance also leads to better pushing approaches by the robot.
+- The failure mode for Diffusion Policy was hitting an already placed box, whereas our guidance functions reduce the chances of that failure mode.
+- NOTE: There is no finetuning done to either of the deployed planners.
 
 ## Sim Demo Videos
 
