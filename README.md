@@ -2,7 +2,7 @@
 
 Code for **"Overshoot-Aware Diffusion Guidance for Nonprehensile Pushing with Mobile Robots"**, currently under review for **CoRL 2026** ([OpenReview](https://openreview.net/forum?id=xYsXfsZfCV)).
 
-This repo trains and evaluates a diffusion-based trajectory planner for nonprehensile multi-box pushing with a mobile robot. The planner is composed of:
+This repo trains and evaluates a diffusion-based trajectory planner for nonprehensile multi-box pushing with a mobile robot. It's composed of:
 
 - A **TSP-based assignment** layer ([tsp_planner/](tsp_planner/)) that orders box-to-goal subtasks using the LKH solver.
 - A **diffusion trajectory planner** ([trajectory_planner/](trajectory_planner/)) with overshoot-aware guidance for each push subtask.
@@ -25,7 +25,7 @@ This repo trains and evaluates a diffusion-based trajectory planner for nonprehe
 
 ## Installation
 
-The repo targets **Python 3.10+** on Linux.
+The repo targets **Python 3.10+**. Works on linux and Mac confirmed, havent tested on windows.
 
 ### 1. Clone
 
