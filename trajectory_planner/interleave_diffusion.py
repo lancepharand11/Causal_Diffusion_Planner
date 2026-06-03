@@ -249,7 +249,10 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
                 phase_b_robot_cond = robot_x0_hat
 
             # Phase B: with grad when guiding (both methods need it for obj -> robot backprop)
-            if guide_now:
+            # ! skip entirely for NavigateTo -> box is stationary so obj_eps is unused
+            obj_eps = None
+            obj_x0_hat = None
+            if guide_now and is_push.any():
                 robot_cond_window = torch.cat([robot_history_norm, phase_b_robot_cond], dim=1)
                 obj_window = torch.cat([target_history_norm, object_future], dim=1)
                 obj_eps_full = self._phase_forward(
@@ -259,7 +262,7 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
                 )
                 obj_eps = obj_eps_full[:, To:].float()
                 obj_x0_hat = tweedie_x0(object_future, obj_eps, alpha_bar_t)
-            elif apply_guidance:
+            elif apply_guidance and is_push.any():
                 with torch.no_grad():
                     robot_cond_window = torch.cat([robot_history_norm, robot_x0_hat], dim=1)
                     obj_window = torch.cat([target_history_norm, object_future], dim=1)
@@ -391,12 +394,18 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
 
             # object DDIM step
             # detach in case obj_eps came from the grad-enabled Phase B
-            if apply_guidance:
+            # obj_eps is None when Phase B was skipped (NavigateTo) -> no DDIM step
+            if apply_guidance and obj_eps is not None:
                 object_future = scheduler.step(
                     obj_eps.detach(), timestep, object_future, eta=self.ddim_eta,
                 ).prev_sample
 
         if apply_guidance:
+            # ! NavigateTo: box is stationary so clamp obj prediction to last observed pose
+            nav_mask = (skill_token == 0)
+            if nav_mask.any():
+                last_obj = target_history_norm[:, -1:].expand(B, Tp, self.box_pose_dim).contiguous()
+                object_future = torch.where(nav_mask[:, None, None], last_obj, object_future)
             return robot_future, object_future
 
         return robot_future, None

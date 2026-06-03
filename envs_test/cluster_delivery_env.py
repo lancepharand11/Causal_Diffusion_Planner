@@ -1,10 +1,3 @@
-"""
-Multiple docking stations delivery envs for multi-box testing for the causal diffusion planner
-
-Env: 6 fixed goal slots in three 2x1 clusters spread across the arena with a large
-static obstacle in the center. 6 boxes, random positions every episode
-"""
-
 import pygame
 
 from envs_test.multi_box_test_env import MultiBoxTestEnv, run_from_args
@@ -19,6 +12,13 @@ _DOCKING_STATIONS = [
 
 
 class ClusterDeliveryTestEnv(MultiBoxTestEnv):
+    """
+    Multiple docking stations delivery envs for multi-box testing for the causal diffusion planner
+
+    Env: 6 fixed goal slots in three 2x1 clusters spread across the arena with a large
+    static obstacle in the center. 6 boxes, random positions every episode
+    """
+
     DEFAULT_TEST_CFG = "cluster_delivery_config.yaml"
     CAPTION = "Cluster Delivery Test"
     ENV_LABEL = "Cluster-Delivery"
@@ -75,16 +75,14 @@ if __name__ == "__main__":
 
     """
      python envs_test/cluster_delivery_env.py --model_type interleave \
-                        --ckpt_path multi_box_planner_ckpts/20260512-1130_4_ddim_int_seq/epoch_0080.pt \
+                        --ckpt_path multi_box_planner_ckpts/20260512-1130_4_ddim_int/epoch_0080.pt \
                         --apply_guidance \
-                        --guidance_method mpgd \
+                        --guidance_method dps \
                         --assignment tsp \
-                        --debug_plot_no_guidance \
-                        --goal_tolerance 0.01 \
+                        --goal_tolerance 0.02 \
                         --trained_ddp \
                         --render \
-                        --eval_out_dir trajectory_planner/eval \
-                        --seed 8
+                        --seed 42
     """
     
     """
@@ -144,7 +142,7 @@ if __name__ == "__main__":
     """
     python envs_test/cluster_delivery_env.py --model_type "Diffusion Policy" \
                         --ckpt_path baselines/DiffusionPolicy/checkpoints_diffusion_policy/20260518-0122_no_resnet/epoch_0080.pt \
-                        --goal_tolerance 0.04 \
+                        --goal_tolerance 0.02 \
                         --render \
                         --trained_ddp \
                         --seed 8

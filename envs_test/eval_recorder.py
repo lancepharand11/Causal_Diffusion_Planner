@@ -54,8 +54,7 @@ class EvalRecorder:
         - lets the offline post recompute efficiency metrics without 
         rerunning episodes if a bug is found in the online compute
 
-    Agg stats (CI, IQR, mean/min/max) are done post-hoc by a separate
-    script reading the JSONL
+    ! stats are done post exp by a separate script
     """
 
     FALLBACK_DIRNAME = "_offline_recompute_fallback"

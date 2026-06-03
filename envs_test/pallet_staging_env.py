@@ -1,17 +1,16 @@
-"""
-Warehouse pallet staging test environment for the causal diffusion planner.
-
-Env: 6 single goal slots arranged around a large central static obstacle —
-"chairs around the dinner table". 6 boxes, random positions every episode.
-
-Tests overshoot: each goal sits only 0.03m from the central obstacle wall, so
-any push that overshoots the goal pins the box against the obstacle.
-"""
-
 from envs_test.multi_box_test_env import MultiBoxTestEnv, run_from_args
 
 
 class PalletStagingTestEnv(MultiBoxTestEnv):
+    """
+    Warehouse pallet staging test environment for the causal diffusion planner
+
+    Env: 6 single goal slots arranged around a large central static obstacle 
+    "chairs around the dinner table". 6 boxes, random positions every episode
+
+    Tests overshoot: each goal sits only 0.03m from the central obstacle wall, so
+    any push that overshoots the goal pins the box against the obstacle.
+    """
     DEFAULT_TEST_CFG = "pallet_staging_config.yaml"
     CAPTION = "Pallet Staging Test"
     ENV_LABEL = "Pallet-Staging"
@@ -23,10 +22,9 @@ if __name__ == "__main__":
 
     """
     python envs_test/pallet_staging_env.py --model_type interleave \
-                        --ckpt_path multi_box_planner_ckpts/20260505-2327_4_ddim/epoch_0100.pt \
+                        --ckpt_path multi_box_planner_ckpts/20260512-1130_4_ddim_int/epoch_0080.pt \
                         --apply_guidance \
                         --guidance_method dps \
-                        --debug_plot_no_guidance \
                         --goal_tolerance 0.02 \
                         --trained_ddp \
                         --render \

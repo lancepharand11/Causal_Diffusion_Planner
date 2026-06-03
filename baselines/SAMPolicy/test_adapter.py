@@ -171,7 +171,7 @@ class SAMTestAdapter:
                      (gx + half_side, gy + half_side), (gx - half_side, gy + half_side)]
             self._fill_poly_global(seg, verts, GOAL_AREA_SEG_INDEX / MAX_SEG_INDEX)
 
-        # boxes -> placed / target / unplaced at distinct intensities
+        # boxes -> placed / target / unplaced at intensities
         for i, shape in enumerate(env.box_shapes):
             verts = [shape.body.local_to_world(v) for v in shape.get_vertices()]
             verts = [(v[0], v[1]) for v in verts]
@@ -236,9 +236,7 @@ class SAMTestAdapter:
             self._cached_spfa_goal_key = None
 
             # refresh SAMPositionController's c-space references so SPFA-based
-            # path planning sees the up-to-date occupancy (placed boxes added /
-            # cleared between episodes). configuration_space_thin reuses the
-            # dilated mask so check_straight stays conservative.
+            # path planning sees the up-to-date occupancy 
             cspace_int = self._cached_cspace.astype(np.int32)
             if self._pos_controller is None:
                 env = self.env
@@ -407,13 +405,6 @@ class SAMTestAdapter:
         (benchnpin-style). Total frame budget across the whole path is
         t_max_per_action * max(1, len(path) - 1) -> safety net since benchnpin
         has no per-action cap.
-
-        Always ticks at least one env.step + render call (even on degenerate
-        same-position paths) so the pygame window doesn't freeze and the outer
-        plan_step counter doesn't run out without any motion.
-
-        step_callback: Used by the eval recorder to log per-frame robot xy +
-        skill + placement snapshots
 
         returns: (frames_used, distance_traveled, terminated)
             - terminated == True if env.episode_discard fired, all boxes placed,

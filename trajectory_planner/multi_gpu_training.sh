@@ -25,13 +25,24 @@ echo "Running on host" $(hostname)
 echo "Job ID: ${SLURM_JOB_ID}"
 echo "Submit dir: ${SLURM_SUBMIT_DIR}"
 
+# dump GPU state -> catches "CUDA initialization: NVIDIA driver too old"
+# silently falling back to CPU (catastrophic for a multi-GPU DDP training job
+# that would burn 48h of allocation getting <1% throughput).
+echo "=== nvidia-smi ==="
+nvidia-smi || echo "nvidia-smi not available / no GPU visible"
+echo "=================="
+
 REPO_ROOT="$SLURM_SUBMIT_DIR"  # project root (submit from Temporal_diffusion/)
 PKG_DIR="$SLURM_SUBMIT_DIR"
 
 cd $SLURM_SUBMIT_DIR
 
-# ! Don't purge on killarney 
+# ! Don't purge on killarney
 # module purge
+# NOTE: gcc/opencv force python/3.10 -> python/3.11 (the CC ML wheelhouse,
+# including pymunk 6.11.1, torch, etc., is built for 3.11; the 3.10 wheelhouse
+# is missing most of what we need). So we accept the swap and pin torch in the
+# heredoc below to a wheel built against CUDA <= 12.8 (driver 570.148 max).
 module load python/3.10
 module load gcc opencv
 
@@ -43,11 +54,16 @@ source "$SLURM_TMPDIR/env/bin/activate"
 
 pip install --no-index --upgrade pip
 pip install --no-index "setuptools<82"
+# Pre-install torch/torchvision BEFORE requirements.txt -> requirements.txt
+# leaves them unpinned so pip would otherwise grab torch 2.12 (CUDA 13.x, needs
+# driver 580+). Pin to 2.6 here -> built against CUDA <= 12.6, works on driver
+# 570 (CUDA 12.8). Bump only after confirming the new wheel's CUDA tag is <= 12.8.
+pip install --no-index "torch==2.6.0+computecanada" "torchvision==0.21.0+computecanada"
 pip install --no-index -r trajectory_planner/requirements.txt
 # pip install --no-index --force-reinstall "setuptools<82"
 
 # transfer data to the compute node's local storage, recommended from alliance docs
-DATA_SRC="/home/lancep11/projects/aip-sl2smith/lancep11/Causal_Diffusion_Planner/data/training_episodes/combined_final_500.zarr"
+DATA_SRC="/home/lancep11/projects/aip-sl2smith/lancep11/training_Causal_Planner/data/training_episodes/combined_final_500.zarr"
 DATA_DST="$SLURM_TMPDIR/replay.zarr"
 rsync -a "$DATA_SRC/" "$DATA_DST/"
 EOF
@@ -61,6 +77,13 @@ export ZARR_PATH="$SLURM_TMPDIR/replay.zarr"
 # pip check || { echo "Dependency problems"; exit 1; }
 pip check || echo "WARN: pip check reported issues"
 
+# torch / CUDA sanity -> driver 570.148 supports up to CUDA 12.8.
+# If torch.version.cuda > 12.8, the wheel was built for a newer driver and
+# falls back to CPU (would silently waste the 2-GPU allocation).
+echo "=== torch CUDA check ==="
+python3 -c "import sys, torch; print('python:', sys.version.split()[0]); print('torch:', torch.__version__); print('torch.version.cuda:', torch.version.cuda); print('cuda.is_available:', torch.cuda.is_available()); print('cuda.device_count:', torch.cuda.device_count())"
+echo "======================="
+
 # create output directories 
 # RUN_DIR="$PKG_DIR/trajectory_planner/runs_temporal_diff_planner"
 # CKPT_DIR="$PKG_DIR/trajectory_planner/checkpoints_temporal_diff_planner"
@@ -73,7 +96,7 @@ mkdir -p "$RUN_DIR" "$CKPT_DIR"
 export PYTHONPATH="$REPO_ROOT:$PYTHONPATH"
 
 # ! IMP: Use the train script of the correct policy to be trained
-TRAIN_SCRIPT="$PKG_DIR/trajectory_planner/training_joint_diffusion.py"
+TRAIN_SCRIPT="$PKG_DIR/trajectory_planner/training_two_phase_diffusion.py"
 
 # checks
 ls -l "$TRAIN_SCRIPT" || { echo "Missing training.py"; exit 1; }

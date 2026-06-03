@@ -14,7 +14,7 @@ import yaml
 from envs_common.base_env import BaseEnv
 from envs_training.training_offline_methods.env import BoxPushTrainingEnv as BoxPushTrainEnv
 from envs_common.obs_builder import ObsBuilder
-from envs_common.common.controller.position_controller import PositionController
+from envs_common.common.controller.position_controller import SimPositionController as PositionController
 from envs_common.common.renderer import Renderer
 from envs_common.common.robot import Robot
 from envs_common.common.sim_utils import generate_sim_agent
@@ -999,6 +999,15 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         from trajectory_planner.joint_diffusion import JointDiffusionPlanner
         eval_cfg = EvalConfig(seed=seed)
         policy = JointDiffusionPlanner.from_checkpoint(
+            ckpt_path, eval_cfg, trained_DDP=trained_DDP)
+    elif model_type == "joint_guided":
+        # joint planner + DPS guidance ablation. Same checkpoint as 'joint',
+        # JointGuidedEvalConfig carries the per-term c_* weights + guidance_start_frac
+        from trajectory_planner.joint_guid_diffusion import (
+            JointGuidedDiffusionPlanner, JointGuidedEvalConfig,
+        )
+        eval_cfg = JointGuidedEvalConfig(seed=seed)
+        policy = JointGuidedDiffusionPlanner.from_checkpoint(
             ckpt_path, eval_cfg, trained_DDP=trained_DDP)
     elif model_type == "compdiffuser":
         from baselines.CompDiffuser.eval_config import EvalConfig as CompDiffEvalConfig
@@ -2002,7 +2011,7 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
 def make_eval_parser(description="Multi-box push test"):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--model_type", type=str,
-                        choices=["interleave", "sequential", "joint", "compdiffuser", "sam", "Diffusion Policy"],
+                        choices=["interleave", "sequential", "joint", "joint_guided", "compdiffuser", "sam", "Diffusion Policy"],
                         required=True)
     parser.add_argument("--ckpt_path", type=str, required=True)
     parser.add_argument("--n_episodes", type=int, default=5)

@@ -18,10 +18,6 @@ goals:
       - [1.5, 1]
 
 # upper bound on outer plan-step iterations in evaluate() before forcing a timeout
-max_plan_steps: 200
+max_plan_steps: 200  # this is soft
 
-# physical env.step() budget per episode -> primary timeout for offline diffusion
-# methods so the cap is consistent across compdiffuser / interleave / sequential /
-# DP regardless of how many env.steps each method runs per plan_step. SAM uses
-# sam.episode_t_max separately.
-max_env_steps: 35000
+max_env_steps: 35000  # this is hard

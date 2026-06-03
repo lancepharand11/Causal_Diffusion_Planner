@@ -53,7 +53,7 @@ goal:
 
 # Central static obstacle
 static_obstacle:
-  probability: 0.90  # percent eps w/ it
+  probability: 0.20  # percent eps w/ it
   dims: [0.20, 0.50]     # width x height in meters
 
 # Pymunk physics

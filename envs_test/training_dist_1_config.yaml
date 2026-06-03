@@ -1,0 +1,11 @@
+# Auto-generated from BoxPushTrainingEnv (collector.py distribution)
+
+goals:
+- anchor: [-0.1019, 0.413]
+- anchor: [-0.0747, -0.1218]
+- anchor: [-1.0739, -0.1471]
+- anchor: [0.9953, 0.289]
+- anchor: [-0.7758, 0.4181]
+- anchor: [0.6321, -0.3979]
+max_plan_steps: 200
+max_env_steps: 35000

@@ -27,6 +27,8 @@ benchnpin/baselines/box_delivery/sac/vector_logs/
 
 /plots
 
+/runs_*
+
 /model_checkpoints
 
 single_box_test.py
