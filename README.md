@@ -44,18 +44,29 @@ pip install --upgrade pip "setuptools<82"
 
 ### 3. Install Python dependencies
 
-Install PyTorch first (pick the build that matches your CUDA driver — see [pytorch.org](https://pytorch.org/get-started/locally/)):
+Install Isaac sim first:
 
 ```bash
-pip install torch torchvision
+pip install 'isaacsim[all]==6.0.0' --extra-index-url https://pypi.nvidia.com
+```
+
+Install PyTorch first (pick the build that matches your CUDA driver — see [pytorch.org](https://pytorch.org/get-started/locally/)). An example:
+
+```bash
+pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cu128
 ```
 
 Then install the rest:
 
 ```bash
 pip install -r requirements.txt
-pip install -r trajectory_planner/requirements.txt
 pip install -e .
+```
+
+Then:
+
+```bash
+pip install "numba==0.63.1" "llvmlite==0.46.0" "numpy==2.3.1" "matplotlib==3.10.8" "networkx==3.6.1" "typing_extensions==4.12.2" "click==8.1.7" --no-deps
 ```
 
 ### 4. Install the SPFA shortest-path module
