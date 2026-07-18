@@ -1,0 +1,34 @@
+# Recorder + teleop params. Topic names MUST match config_isaac.yaml['ros2'].
+
+episode_recorder:
+  ros__parameters:
+    # output dir for per-episode bags (one subdir per episode)
+    output_dir: "data/training_episodes_isaac/bags"
+    storage_id: "mcap"
+
+    # data topics to record (type strings required for generic subscriptions)
+    data_topics:
+      - "/camera/color/image_raw"
+      - "/camera/color/camera_info"
+      - "/camera/aligned_depth_to_color/image_raw"
+      - "/imu"
+      - "/odom"
+      - "/cmd_vel"
+      - "/sim/state"
+    data_types:
+      - "sensor_msgs/msg/Image"
+      - "sensor_msgs/msg/CameraInfo"
+      - "sensor_msgs/msg/Image"
+      - "sensor_msgs/msg/Imu"
+      - "nav_msgs/msg/Odometry"
+      - "geometry_msgs/msg/Twist"
+      - "tb3_pushing_msgs/msg/SimState"
+
+    episode_topic: "/sim/episode"
+
+teleop_keyboard:
+  ros__parameters:
+    cmd_vel_topic: "/cmd_vel"
+    user_cmd_topic: "/user/cmd"
+    linear_speed: 0.2           # m/s
+    angular_speed: 1.0          # rad/s
