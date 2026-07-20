@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import time
 
 import rclpy
 from rclpy.node import Node
@@ -259,6 +260,10 @@ def main():
     obs_every = max(1, round(sim_cfg["obs_dt"] / sim_cfg["render_dt"]))
     steps = 0
 
+    # custom sampling rate to reduce bag size
+    sensor_period = 1.0 / float(sim_cfg.get("sensor_publish_hz", 10))
+    last_sensor_pub = 0.0
+
     tele_lin = float(cfg["teleop"]["linear_speed"])
     tele_ang = float(cfg["teleop"]["angular_speed"])
 
@@ -276,15 +281,22 @@ def main():
 
         term, info = env.tick()
 
-        pub.publish_sensors(env)
+        now_s = time.monotonic()
+        if now_s - last_sensor_pub >= sensor_period:
+            pub.publish_sensors(env)
+            last_sensor_pub = now_s
+    
         steps += 1
         if steps % obs_every == 0:
             pub.publish_state(env.build_sim_state())
 
         cmd = pub.poll_user_cmd()
         if cmd == "quit":
-            break 
-        
+            # user is done -> discard the in-progress episode, then stop
+            pub.publish_episode(EpisodeEvent.DISCARD, env.episode_idx)
+            time.sleep(0.3)
+            break
+
         if term or cmd == "discard" or info["episode_discard"]:
             discard = info["episode_discard"] or cmd == "discard"
             pub.publish_episode(

@@ -42,7 +42,7 @@ camera:
   lidar_prim: "base_scan"          # turtlebot3 lidar link (child of /World/Burger) to deactivate
 
   mount_xyz: [0.02, 0.0, 0.17]     # m (forward, left, up) — forward at the body's front edge
-  mount_pitch_deg: 0.0  # negative = tilt down
+  mount_pitch_deg: -15.0  # in deg. negative = tilt down
 
 # ── Pushable box — 8cm cubes (now real 3D rigid bodies) ─────────────────
 box:
@@ -50,9 +50,9 @@ box:
   mass: 0.05             # kg — TUNE so a 0.22 m/s push moves it realistically
   static_friction: 0.5
   dyn_friction: 0.4
-  linear_damping: 2.0    # so the box stops when not being pushed
+  linear_damping: 2.0  # so the box stops when not being pushed
   angular_damping: 2.0
-  color: [0.8, 0.6, 0.4] # rgb 0-1
+  color: [0.35, 0.2, 0.08]  # rgb 0-1, dark brown
 
 # ── Goal slots — now VISIBLE floor decals (camera must see them) ─────────
 goal:
@@ -70,8 +70,9 @@ static_obstacle:
 # ── Physics ─────────────────────────────────────────────────────────────
 sim:
   physics_dt: 0.00833    # s (120 Hz)
-  render_dt: 0.0333      # s (30 Hz) — also the camera publish period
+  render_dt: 0.0333      # s (30 Hz) render step
   obs_dt: 0.5            # s between recorded observations (gated in the converter)
+  sensor_publish_hz: 10  # rate rgb/depth/imu/odom are recorded
   gravity: -9.81         # m/s^2 (real now)
   solver_position_iterations: 16
   solver_velocity_iterations: 4
@@ -109,4 +110,4 @@ ros2:
 # ── Data collection ─────────────────────────────────────────────────────
 data:
   save_dir: "data/training_episodes_isaac"
-  assignment_strategy: "tsp"     # greedy | tsp
+  assignment_strategy: "tsp"  # greedy OR tsp are the only valid ones

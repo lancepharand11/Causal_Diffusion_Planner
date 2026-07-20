@@ -1,6 +1,7 @@
 #include "tb3_pushing/episode_recorder.hpp"
 
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <memory> 
@@ -43,6 +44,11 @@ namespace tb3_pushing
 	{
 		output_dir_ = declare_parameter<std::string>("output_dir", "bags");
 		storage_id_ = declare_parameter<std::string>("storage_id", "mcap");
+
+		std::time_t t = std::time(nullptr);
+		char stamp[32];
+		std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", std::localtime(&t));
+		output_dir_ = (std::filesystem::path(output_dir_) / stamp).string();
 
 		const auto names = declare_parameter<std::vector<std::string>>("data_topics", 
 							std::vector<std::string>{});

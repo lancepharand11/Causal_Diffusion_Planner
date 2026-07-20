@@ -128,6 +128,7 @@ class BurgerRobot:
             [-1.0, 0.0, 0.0], 
             [0.0, np.cos(p), np.sin(p)]
         ])
+        R = R.T
         m3 = Gf.Matrix3d(*R.flatten().tolist())
         m4 = Gf.Matrix4d()
         m4.SetIdentity()

@@ -25,7 +25,7 @@ This repo trains and evaluates a diffusion-based trajectory planner for nonprehe
 
 ## Installation
 
-The repo targets **Python 3.10+**. Works on linux and Mac confirmed, havent tested on windows.
+The repo targets **Python 3.10+**. Works on linux confirmed, havent tested on mac and windows.
 
 ### 1. Clone
 
@@ -93,11 +93,50 @@ python tsp_planner/test_planner.py
 
 The diffusion planner is trained from teleop demonstrations stored as a Zarr dataset.
 
-**Collect data** (manual teleop, arrow keys + Q/E):
+**Collect data** — two teleop options:
+
+*2D pygame env:*
 
 ```bash
 python envs_training/training_offline_methods/collector.py
 ```
+
+*3D Isaac Sim (ROS 2):* records one rosbag2/mcap bag per episode. NOTE: this version includes a camera on the robot where images are taken from the robot's POV. Build the workspace once:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+cd ros2_ws && colcon build && cd ..
+```
+
+Then run in **two terminals**. Start the sim first, then the recorder waits on `/sim/episode`:
+**IMP**: remember to activate your conda env first
+```bash
+# Terminal 1 — Isaac sim (.venv has isaacsim); activate the venv LAST so `python` is the Isaac one
+source /opt/ros/jazzy/setup.bash && source ros2_ws/install/setup.bash
+python envs_training/training_offline_methods_isaac/run_sim.py
+
+# Terminal 2 — teleop + recorder (opens an xterm for the keyboard)
+source /opt/ros/jazzy/setup.bash && source ros2_ws/install/setup.bash
+ros2 launch tb3_pushing collect.launch.py
+```
+
+Controls: **arrows** drive, **Q/E** fine turn, **SPACE** stop, **N** discard episode, **ESC** quit. Episodes auto-save on task success; bags land in `data/training_episodes_isaac/bags/<timestamp>/episode_XXXX/`.
+
+**View the camera** (sim running) — check the RGB/depth stream with rqt:
+
+```bash
+source /opt/ros/jazzy/setup.bash && source ros2_ws/install/setup.bash
+ros2 run rqt_image_view rqt_image_view
+```
+
+if need to install, do:
+```bash
+sudo apt install ros-jazzy-rqt-image-view
+```
+
+Pick `/camera/color/image_raw` (RGB) or `/camera/aligned_depth_to_color/image_raw` (depth) from the dropdown.
+
+Convert the bags into the training Zarr with [bag_to_zarr.py](ros2_ws/src/tb3_pushing_convert/tb3_pushing_convert/bag_to_zarr.py) *(WIP)*.
 
 **Train the planner** (single GPU):
 
