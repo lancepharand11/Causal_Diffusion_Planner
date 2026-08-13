@@ -8,7 +8,7 @@ class EvalConfig:
     num_inference_steps: int = 50
     ddim_eta: float = 0.0
     # grad_max_norm: float = 0.2  # per-sample gradient clipping for guidance
-    guidance_scale: float = 0.15  # zeta' for DPS gradient-norm normalization
+    guidance_scale: float = 0.15  # used as backup if c_i not set. originally: zeta' for DPS gradient-norm normalization
     # ! IMP: skip the guidance update when total cost is below this threshold.
     # avoids amplifying numerical-noise direction to a unit vector via DPS
     # normalization when the costs are effectively satisfied.

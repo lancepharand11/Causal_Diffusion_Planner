@@ -22,10 +22,11 @@ Per-run, groups by (model_name, tolerance) and reports:
     - Inference latency (ms)   (mean, IQR, min, max)    pooled
     - Steps to completion      (mean, IQR, min, max)    success eps only
     - Wall-time s to complete  (mean, IQR, min, max)    success eps only
-    - Boxes-placed fraction    (mean, IQR, min, max)
+    - Boxes-placed fraction    (mean, IQR, std, n, min, max)
     - Robot-wall coll / ep     (mean, IQR, min, max)
     - Object-wall coll / ep    (mean, IQR, min, max)
     - Failure-mode counts      (timeout, placed_box_knocked, success)
+    - Termination counts       (the refinement of the 3 bins above)
 
 Usage:
     python post_process_data.py <eval_out_dir>
@@ -58,14 +59,14 @@ def _stats(arr, want=("mean", "iqr", "min", "max")):
         - arr: 1D array-like, nans dropped
         - want: tuple of stat names to compute
 
-    returns: dict {stat: value}, nan on every key if empty.
+    returns: dict {stat: value}, nan on every key if empty ("n" -> 0).
     """
     a = np.asarray(arr, dtype=np.float64)
     a = a[~np.isnan(a)]
     out = {}
     if len(a) == 0:
         for s in want:
-            out[s] = float("nan")
+            out[s] = 0 if s == "n" else float("nan")
         return out
     if "mean" in want:
         out["mean"] = float(a.mean())
@@ -73,6 +74,12 @@ def _stats(arr, want=("mean", "iqr", "min", "max")):
         out["median"] = float(np.median(a))
     if "iqr" in want:
         out["iqr"] = _iqr(a)
+        
+    # data for CI calc
+    if "std" in want:
+        out["std"] = float(a.std(ddof=1)) if len(a) > 1 else float("nan")
+    if "n" in want:
+        out["n"] = int(len(a))
     if "min" in want:
         out["min"] = float(a.min())
     if "max" in want:
@@ -86,6 +93,93 @@ def _pool_lists(series):
     if not chunks:
         return np.array([], dtype=np.float64)
     return np.concatenate(chunks)
+
+
+# termination labels
+TERMINATION_VALUES = (
+    "SUCCESS",
+    "DISTURB_BY_BOX",
+    "DISTURB_BY_ROBOT",
+    "TIMEOUT_WEDGED",
+    "TIMEOUT_SLOW",
+)
+
+# JSONLs written before the 5-way split have no `termination` field. we do NOT
+# guess a label from the 3 coarse bins -> those episodes are marked here instead
+LEGACY_TERMINATION = "UNSPECIFIED"
+
+# appended to every aggregate CSV name to get its per-episode counterpart
+EPISODE_CSV_SUFFIX = "_episodes"
+
+
+def _warn_legacy_terminations(ep_rows):
+    """Flag episodes from pre-5-way-split JSONLs so they aren't silently pooled."""
+    n = sum(1 for r in ep_rows if r["termination"] == LEGACY_TERMINATION)
+    if n:
+        print(f"[warn] {n}/{len(ep_rows)} episodes have no `termination` field "
+              f"(JSONL predates the 5-way split) -> marked {LEGACY_TERMINATION}")
+
+
+def _termination_series(df):
+    """
+    `termination` column as strings, LEGACY_TERMINATION where absent/blank.
+
+    args:
+        - df: episode DataFrame from one run's JSONL
+    returns: pd.Series of str, same index as df
+    """
+    if len(df) == 0:
+        return pd.Series(dtype=object)
+    if "termination" not in df:
+        return pd.Series([LEGACY_TERMINATION] * len(df), index=df.index)
+    s = df["termination"].fillna("").astype(str)
+    return s.where(s.isin(TERMINATION_VALUES), LEGACY_TERMINATION)
+
+
+def episode_rows(jsonl_path, model_variant=None, env_name="", run_id=""):
+    """
+    One row per evaluation episode -> the raw inputs behind every aggregate.
+
+    Keeps the numerator (n_placed) and denominator (M) separate so BPF and any
+    CI on it can be recomputed downstream
+
+    args:
+        - jsonl_path: path to <run_tag>.jsonl written by EvalRecorder
+        - model_variant: dir-level variant name; falls back to meta model_name
+        - env_name, run_id: tree-walk context, blank in per-run mode
+    returns: list of dicts, one per episode
+    """
+    jsonl_path = Path(jsonl_path)
+    meta_path = jsonl_path.parent / (jsonl_path.stem + ".meta.json")
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+
+    df = pd.read_json(jsonl_path, lines=True)
+    if len(df) == 0:
+        return []
+
+    meta_model_name = meta.get("model_name", jsonl_path.stem)
+    tolerance = float(meta.get("tolerance", float("nan")))
+    term = _termination_series(df)
+
+    rows = []
+    for i, rec in df.iterrows():
+        rows.append({
+            "model_variant": model_variant or meta_model_name,
+            "meta_model_name": meta_model_name,
+            "env": env_name,
+            "run_id": run_id,
+            "tolerance": tolerance,
+            "episode_idx": int(rec.get("episode", i)),
+            "seed": int(rec.get("seed", -1)),
+            "n_placed": int(rec.get("boxes_placed", 0)),
+            "M": int(rec.get("n_boxes_total", meta.get("n_goals", 0))),
+            "termination": term.loc[i],
+            "success": bool(rec.get("success", False)),
+            "failure_mode": rec.get("failure_mode") or "",
+            "steps": int(rec.get("steps", 0)),
+            "wall_time_s": float(rec.get("wall_time_s", float("nan"))),
+        })
+    return rows
 
 
 # per-run summary
@@ -136,8 +230,12 @@ def summarize_run(jsonl_path):
                         want=("mean", "iqr", "min", "max"))
 
     # boxes-placed fraction -> across ALL eps
-    bp_frac = df["boxes_placed_frac"].to_numpy(dtype=np.float64)
-    bp_stats = _stats(bp_frac, want=("mean", "iqr", "min", "max"))
+    if "boxes_placed" in df and "n_boxes_total" in df:
+        bp_frac = (df["boxes_placed"].to_numpy(dtype=np.float64)
+                   / df["n_boxes_total"].to_numpy(dtype=np.float64))
+    else:
+        bp_frac = df["boxes_placed_frac"].to_numpy(dtype=np.float64)
+    bp_stats = _stats(bp_frac, want=("mean", "iqr", "std", "n", "min", "max"))
 
     # wall collisions -> robot + object channels kept separate
     rw = df["wall_collisions_robot"].to_numpy(dtype=np.float64)
@@ -153,10 +251,16 @@ def summarize_run(jsonl_path):
         "placed_box_knocked": int((fm == "placed_box_knocked").sum()),
     }
 
+    # termination counts -> the 5-way refinement of the 3 failure-mode bins
+    term = _termination_series(df)
+    term_counts = {t: int((term == t).sum()) for t in TERMINATION_VALUES}
+    term_counts[LEGACY_TERMINATION] = int((term == LEGACY_TERMINATION).sum())
+
     return {
         "model": model_name,
         "tolerance": tolerance,
         "n_episodes": int(n_episodes),
+        "terminations": term_counts,
         "success_rate": success_rate,
         "wilson_ci_lo": float(wilson_lo),
         "wilson_ci_hi": float(wilson_hi),
@@ -191,6 +295,11 @@ def print_summary(s):
     print(f"  Failure modes: success={s['failure_modes']['success']}  "
           f"timeout={s['failure_modes']['timeout']}  "
           f"placed_box_knocked={s['failure_modes']['placed_box_knocked']}")
+    term = s.get("terminations", {})
+    if term:
+        print("  Terminations: " + "  ".join(
+            f"{k}={v}" for k, v in term.items() if v
+        ))
 
     def _row(name, d, keys):
         parts = []
@@ -228,6 +337,9 @@ def _flatten_for_csv(s):
         "fm_timeout": s["failure_modes"]["timeout"],
         "fm_placed_box_knocked": s["failure_modes"]["placed_box_knocked"],
     }
+    # 5-way termination counts alongside (not replacing) the fm_* bins
+    for t, c in s.get("terminations", {}).items():
+        row[f"term_{t.lower()}"] = c
     for block_name, block in [
         ("spl", s["spl_per_box"]),
         ("lat_ms", s["latency_ms"]),
@@ -322,6 +434,8 @@ def process_root_tree(root_dir: Path, master_csv: Path | None,
     returns: (per_model_env, all_rows, missing)
     """
     per_model_env: dict[tuple[str, str], list[dict]] = {}
+    # raw per-episode rows, keyed the same way as the aggregates
+    per_model_env_eps: dict[tuple[str, str], list[dict]] = {}
 
     for model_variant, run_id, env_name, env_dir in discover_runs(root_dir):
         jsonl_files = sorted(env_dir.glob("*.jsonl"))
@@ -339,10 +453,15 @@ def process_root_tree(root_dir: Path, master_csv: Path | None,
             s["env"] = env_name
             s["run_id"] = run_id
             per_model_env.setdefault((model_variant, env_name), []).append(s)
+            per_model_env_eps.setdefault((model_variant, env_name), []).extend(
+                episode_rows(jp, model_variant=model_variant,
+                             env_name=env_name, run_id=run_id)
+            )
             print_summary(s)
 
     # write per-(model_variant, env) CSVs
     all_rows: list[dict] = []
+    all_ep_rows: list[dict] = []
     for (model_variant, env_name), summaries in sorted(per_model_env.items()):
         summaries.sort(key=lambda s: s["tolerance"])
         rows = []
@@ -367,12 +486,26 @@ def process_root_tree(root_dir: Path, master_csv: Path | None,
         print(f"Saved per-(model,env) CSV -> {out_path}")
         all_rows.extend(rows)
 
+        # per-episode CSV alongside the aggregate one
+        ep_rows = per_model_env_eps.get((model_variant, env_name), [])
+        if ep_rows:
+            ep_path = out_dir / f"{model_variant}_{env_name}{EPISODE_CSV_SUFFIX}.csv"
+            pd.DataFrame(ep_rows).to_csv(ep_path, index=False)
+            print(f"Saved per-episode CSV -> {ep_path}")
+            all_ep_rows.extend(ep_rows)
+
     # master CSV -> concat every row produced above
     if master_csv is None:
         master_csv = root_dir / "all_results.csv"
     master_csv.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(all_rows).to_csv(master_csv, index=False)
     print(f"\nSaved master CSV -> {master_csv}")
+
+    # master per-episode CSV -> one row per episode across every run
+    master_ep_csv = _suffix_path(master_csv, EPISODE_CSV_SUFFIX.lstrip("_"))
+    pd.DataFrame(all_ep_rows).to_csv(master_ep_csv, index=False)
+    print(f"Saved master per-episode CSV -> {master_ep_csv}")
+    _warn_legacy_terminations(all_ep_rows)
 
     # figure out missing (model_variant, env, tol) combos
     observed: dict[tuple[str, str], set[float]] = {}
@@ -491,10 +624,12 @@ def main():
         print(f"\n{'#'*70}\n# ENV: {env_name}\n{'#'*70}")
 
         summaries = []
+        ep_rows = []
         for jp in jsonl_files:
             s = summarize_run(jp)
             s["env"] = env_name
             summaries.append(s)
+            ep_rows.extend(episode_rows(jp, env_name=env_name))
             print_summary(s)
 
         # stable sort within env -> (model, tolerance)
@@ -510,6 +645,12 @@ def main():
             df_flat = pd.DataFrame([_flatten_for_csv(s) for s in summaries])
             df_flat.to_csv(csv_path, index=False)
             print(f"Saved flat CSV -> {csv_path}")
+
+            # per-episode CSV alongside the aggregate one
+            ep_path = _suffix_path(csv_path, EPISODE_CSV_SUFFIX.lstrip("_"))
+            pd.DataFrame(ep_rows).to_csv(ep_path, index=False)
+            print(f"Saved per-episode CSV -> {ep_path}")
+            _warn_legacy_terminations(ep_rows)
 
         processed_any = True
 

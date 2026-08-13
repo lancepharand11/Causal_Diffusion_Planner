@@ -5,7 +5,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
-#SBATCH --time=24:00:00
+#SBATCH --time=10:00:00
 #SBATCH --mail-user=l2pharan@uwaterloo.ca
 #SBATCH --mail-type=ALL
 
@@ -64,12 +64,12 @@ export PYTHONPATH="$REPO_ROOT:$PYTHONPATH"
 # ! update this
 CKPT="multi_box_planner_ckpts/20260512-1130_4_ddim_int_seq/epoch_0080.pt"
 
-TOLERANCES=(0.04 0.02)
+TOLERANCES=(0.02)
 
 N_EPISODES=50
 SEED=42
 
-EVAL_ROOT="$SCRATCH/eval/interleave_dps/${SLURM_JOB_ID}"
+EVAL_ROOT="$SCRATCH/eval/interleave_dps/ablate_cost/${SLURM_JOB_ID}"
 # OLD: 3 hand-designed fixed-layout test envs -> swapped for the 3 envs whose
 # goal layouts are sampled from BoxPushTrainingEnv (collector.py distribution).
 # ENV_SCRIPTS=(
@@ -95,8 +95,11 @@ EVAL_ROOT="$SCRATCH/eval/interleave_dps/${SLURM_JOB_ID}"
 #     "envs_test/training_dist_5_env.py"
 #     "envs_test/training_dist_2_env.py"
 # )
+# ENV_SCRIPTS=(
+#     "envs_test/training_dist_1_env.py"
+# )
 ENV_SCRIPTS=(
-    "envs_test/training_dist_1_env.py"
+    "envs_test/cluster_delivery_env.py"
 )
 
 [ -z "$CKPT" ] && { echo "Set CKPT in the script (TODO/IMP)"; exit 1; }
@@ -117,7 +120,7 @@ for env_script in "${ENV_SCRIPTS[@]}"; do
             --n_episodes "$N_EPISODES" \
             --goal_tolerance "$tol" \
             --seed "$SEED" \
-            --assignment greedy \
+            --assignment tsp \
             --eval_out_dir "$out_dir" \
             || echo "WARN: env=$env_name tol=$tol failed; continuing"
     done

@@ -9,6 +9,15 @@ import numpy as np
 
 FailureMode = Optional[str]  # None | "timeout" | "placed_box_knocked"
 
+# refinement of failure_mode
+TERMINATION_VALUES = (
+    "SUCCESS",
+    "DISTURB_BY_BOX",
+    "DISTURB_BY_ROBOT",
+    "TIMEOUT_WEDGED",
+    "TIMEOUT_SLOW",
+)
+
 
 @dataclass
 class EpisodeRecord:
@@ -22,6 +31,7 @@ class EpisodeRecord:
     # outcome
     success: bool = False
     failure_mode: FailureMode = None
+    termination: str = ""
     boxes_placed: int = 0
 
     # timing
@@ -170,12 +180,18 @@ class EvalRecorder:
                     spl_per_box: Sequence[float],
                     push_eff_per_box: Sequence[float],
                     wall_collisions_robot: int,
-                    wall_collisions_object: int):
+                    wall_collisions_object: int,
+                    termination: str):
         r = self._cur
         assert r is not None, "end_episode called without start_episode"
 
+        assert termination in TERMINATION_VALUES, (
+            f"termination={termination!r} not in {TERMINATION_VALUES}"
+        )
+
         r.success = bool(success)
         r.failure_mode = failure_mode
+        r.termination = termination
         r.steps = int(steps)
         r.total_robot_dist = float(total_robot_dist)
         r.boxes_placed = int(boxes_placed)

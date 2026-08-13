@@ -448,6 +448,7 @@ def guidance_cost(target_traj_unnorm,
                   r_clear: float,
                   sdf_field: Optional[torch.Tensor] = None,
                   d_hat_override: Optional[torch.Tensor] = None,
+                  reduce: bool = True,
                   debug: bool = False
                   ) -> torch.Tensor:
     """
@@ -467,6 +468,10 @@ def guidance_cost(target_traj_unnorm,
                      None -> skip both collision terms.
         - d_hat_override: (B, 2) prefer caller-provided fixed push axis
                           ! recommended -> set once per plan from goal-target geometry
+        - reduce: True (default, guidance path) -> each term summed over the batch
+                  to a scalar, since DPS/MPGD only need d(total)/d(x) and the batch
+                  is independent. False -> per-sample (B,) terms, needed by the CEM
+                  baseline (cem.py), which ranks samples against each other.
 
     returns: cost
     """
@@ -511,12 +516,14 @@ def guidance_cost(target_traj_unnorm,
     # relative contribution is set by the per-term step scale (c_*) on the
     # planner side, not here.
     terms = {
-        'place':   c_place.sum(),
-        'pred':    c_pred.sum(),
-        'coll_b':  c_coll_b.sum(),
-        'coll_r':  c_coll_r.sum(),
-        'retreat': c_retreat.sum(),
+        'place':   c_place,
+        'pred':    c_pred,
+        'coll_b':  c_coll_b,
+        'coll_r':  c_coll_r,
+        'retreat': c_retreat,
     }
+    if reduce:
+        terms = {k: v.sum() for k, v in terms.items()}
     total = sum(terms.values())
 
     if debug:

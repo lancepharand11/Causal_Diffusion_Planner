@@ -3,6 +3,7 @@ import math
 import os
 import random
 import time
+from collections import deque
 
 import numpy as np
 import pygame
@@ -28,6 +29,19 @@ import skills.types
 COL_ROBOT = 1
 COL_BOX = 2
 COL_WALL = 3
+
+# the 5 termination labels
+TERMINATION_VALUES = (
+    "SUCCESS",  # all boxes placed, none disturbed
+    "DISTURB_BY_BOX",  # placed box displaced by the current target box
+    "DISTURB_BY_ROBOT",  # placed box displaced by the robot
+    "TIMEOUT_WEDGED",  # budget exhausted, current target box immobile
+    "TIMEOUT_SLOW",  # budget exhausted while still making progress
+)
+
+
+WEDGE_WINDOW_STEPS = 300  # roughly 10 s for 30 fps rendering
+WEDGE_PINNED_FRAC = 0.5  # min share of the window spent on static geometry
 
 R = lambda theta: np.array(
     [[np.cos(theta), -np.sin(theta)],
@@ -196,6 +210,14 @@ class MultiBoxTestEnv(BaseEnv):
         self.placement_order = []      # [(box_idx, goal_idx), ...] in placement order
         self.n_robot_wall_hits = 0     # bumped by pymunk begin callback
         self.n_box_wall_hits = 0       # bumped by pymunk begin callback
+
+        # termination classification (reset per episode)
+        # dict from _attribute_disturbance or None if no placed box was disturbed
+        self.disturb_event = None
+        # ring buffer of per-step static-geometry contact for the current target
+        # box, for the wedged/slow split
+        self._target_pinned_hist = deque(maxlen=WEDGE_WINDOW_STEPS)
+        self._target_pinned_box_idx = None
 
         if not pygame.get_init():
             pygame.init()
@@ -591,24 +613,127 @@ class MultiBoxTestEnv(BaseEnv):
             gx, gy = self.goal_positions[goal_idx]
             if (abs(b.position.x - gx) >= self.goal_tolerance
                     or abs(b.position.y - gy) >= self.goal_tolerance):
+                if self.disturb_event is None:
+                    self.disturb_event = self._attribute_disturbance(idx)
+                    
                 self.episode_discard = True
                 return True
 
         return False
 
-    def _placed_box_hit_by_other_box(self, placed_body):
-        """True if any other box is in contact w/ this placed box"""
-        in_contact = [False]
+    def _attribute_disturbance(self, box_idx):
+        """
+        finds who displaced placed box
+
+        returns: dict {box_idx, step, by_target_box, by_robot, contact_seen}
+        """
+        placed_body = self.box_bodies[box_idx]
+        target_body = (self.box_bodies[self.current_box_idx]
+                       if self.current_box_idx is not None else None)
+
+        by_robot = self._in_contact_w_robot(placed_body)
+
+        # box-on-box: target box if we know it, else any other box
+        hit_target = [False]
+        hit_any_box = [False]
 
         def check(arbiter):
             for shape in arbiter.shapes:
                 if shape.body is placed_body:
                     continue
                 if getattr(shape, "collision_type", None) == COL_BOX:
-                    in_contact[0] = True
+                    hit_any_box[0] = True
+                    if target_body is not None and shape.body is target_body:
+                        hit_target[0] = True
 
         placed_body.each_arbiter(check)
-        return in_contact[0]
+        by_box = hit_target[0] or (target_body is None and hit_any_box[0])
+
+        contact_seen = by_box or by_robot
+        if not contact_seen:
+            # contact broke before it could be recorded -> nearest body wins
+            # NOTE: just in case
+            px, py = placed_body.position
+            d_robot = math.hypot(self._robot.position.x - px,
+                                 self._robot.position.y - py)
+            d_box = (math.hypot(target_body.position.x - px,
+                                target_body.position.y - py)
+                     if target_body is not None else float("inf"))
+            by_box = d_box <= d_robot
+            by_robot = not by_box
+
+        return {
+            "box_idx": int(box_idx),
+            "step": int(self.step_count),
+            "by_target_box": bool(by_box),
+            "by_robot": bool(by_robot),
+            "contact_seen": bool(contact_seen),
+        }
+
+    def _target_touching_static(self):
+        """True if the current target box is in contact w/ a wall or static obstacle"""
+        idx = self.current_box_idx
+        if idx is None:
+            return False
+
+        body = self.box_bodies[idx]
+        # walls and static obstacles are both COL_WALL -> one check covers both
+        hit = [False]
+
+        def check(arbiter):
+            for shape in arbiter.shapes:
+                if shape.body is body:
+                    continue
+                if getattr(shape, "collision_type", None) == COL_WALL:
+                    hit[0] = True
+
+        body.each_arbiter(check)
+        return hit[0]
+
+    def _update_target_pinned_hist(self):
+        """
+        Sample static-geometry contact for the current target box, for the
+        wedged/slow timeout split
+        """
+        idx = self.current_box_idx
+        if idx is None:
+            return  # between assignments -> keep the last target's history
+
+        if idx != self._target_pinned_box_idx:
+            self._target_pinned_hist.clear()
+            self._target_pinned_box_idx = idx
+        self._target_pinned_hist.append(self._target_touching_static())
+
+    def is_current_target_wedged(self):
+        """
+        True if the target box sat on static geometry for at least
+        WEDGE_PINNED_FRAC of the last WEDGE_WINDOW_STEPS steps.
+            - NOTE: a partial window is never wedged, so a freshly assigned
+        target doesn't count.
+        """
+        hist = self._target_pinned_hist
+        if len(hist) < hist.maxlen:
+            return False
+
+        return (sum(hist) / hist.maxlen) >= WEDGE_PINNED_FRAC
+
+    def classify_termination(self, success):
+        """
+        Map episode outcome -> one of TERMINATION_VALUES
+
+        args:
+            - success: True if every box ended placed at its goal
+        returns: one of TERMINATION_VALUES
+        """
+        if success:
+            return "SUCCESS"
+        if self.disturb_event is not None:
+            return ("DISTURB_BY_BOX" if self.disturb_event["by_target_box"]
+                    else "DISTURB_BY_ROBOT")
+        if self.episode_discard:
+            # discard flagged w/o an attribution record -> use the tie rule
+            return "DISTURB_BY_BOX"
+        return "TIMEOUT_WEDGED" if self.is_current_target_wedged() else "TIMEOUT_SLOW"
 
     def reset(self, seed=None, options=None):
         self._clear_registries()
@@ -632,6 +757,11 @@ class MultiBoxTestEnv(BaseEnv):
         self.placement_order = []
         self.n_robot_wall_hits = 0
         self.n_box_wall_hits = 0
+
+        # termination classification
+        self.disturb_event = None
+        self._target_pinned_hist.clear()
+        self._target_pinned_box_idx = None
 
         if seed is not None:
             random.seed(seed)
@@ -696,6 +826,10 @@ class MultiBoxTestEnv(BaseEnv):
             self.space.step(self.physics_dt)
 
         self._freeze_placed_boxes()
+
+        # before the placement check -> current_box_idx is still set if this
+        # step is the one that places the box
+        self._update_target_pinned_hist()
 
         if not self.episode_discard and self.placed_boxes:
             self.check_placed_box_integrity()
@@ -934,7 +1068,8 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
              assignment_strategy="greedy", debug_plot_no_guidance=False,
              n_comp=None, b_s=40, top_n=5, probe_b_s=4, cfg_scale=2.0,
              guidance_method=None, sam_cfg_path=None,
-             eval_out_dir=None):
+             eval_out_dir=None,
+             cem_n_samples=64, cem_n_iters=4, cem_n_elite=8, cem_nav_mode="guide"):
     """
     Run multi-box push evaluation w/ the given env class.
 
@@ -958,11 +1093,21 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         - cfg_scale: CFG guidance weight (compdiffuser only)
         - sam_cfg_path: path to SAM env config yaml (obs / action geometry + controller params).
                         defaults to envs_training/training_SAM_policy/config.yaml.
+        - cem_n_samples / cem_n_iters / cem_n_elite: CEM population, iterations and
+                        elite count (model_type='cem' only). Total rollouts per plan
+                        = n_samples * n_iters -> sweep these and report the
+                        success-vs-compute curve, not one operating point.
+        - cem_nav_mode: 'guide' (scripted guide policy for NavigateTo, SPFA-routed ->
+                        CEM owns only the push) or 'cem' (CEM drives both modes via
+                        reach_cost, no hand-designed navigator). Report both.
+                        See trajectory_planner/cem.py.
 
     """
     np.random.seed(seed)
     torch.manual_seed(seed)
     random.seed(seed)
+
+    cem_rng = np.random.default_rng(seed)
 
     base_cfg_path = os.path.join(
         os.path.dirname(__file__),
@@ -980,8 +1125,18 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
             eval_out_dir=eval_out_dir,
         )
 
+    # CEM baseline has no checkpoint -> reuses InterleaveEvalConfig for the cost
+    # knobs + per-term c_* weights so it optimizes the same tradeoff as our guidance.
+    # policy is built after env / controller / obs_builder exist (it needs them).
+    is_cem = (model_type == "cem")
+
     # load model
-    if model_type == "interleave":
+    if is_cem:
+        from trajectory_planner.eval_config import InterleaveEvalConfig
+        from trajectory_planner.cem import CEMPlanner
+        eval_cfg = InterleaveEvalConfig(seed=seed)
+        policy = None
+    elif model_type == "interleave":
         from trajectory_planner.eval_config import InterleaveEvalConfig
         from trajectory_planner.interleave_diffusion import InterleaveDiffusionPlanner
         eval_cfg = InterleaveEvalConfig(seed=seed)
@@ -1023,14 +1178,18 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     else:
         raise ValueError(f"Unknown model_type: {model_type}")
 
-    policy.model.eval()
-    policy.ema_model.eval()
-    device = policy.device
+    if is_cem:
+        # rollouts + cost eval are CPU-side (pymunk + scipy EDT), so no GPU hop
+        device = torch.device("cpu")
+    else:
+        policy.model.eval()
+        policy.ema_model.eval()
+        device = policy.device
+
+        n_params = sum(p.numel() for p in policy.ema_model.parameters())
+        print(f"Model params: {n_params:,}")
 
     is_dp = (model_type == "Diffusion Policy")
-
-    n_params = sum(p.numel() for p in policy.ema_model.parameters())
-    print(f"Model params: {n_params:,}")
 
     env = env_cls(
         base_cfg_path=base_cfg_path,
@@ -1044,19 +1203,23 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     occ_cfg = cfg["occ"]
     needs_full_obs = (model_type != "compdiffuser")
 
+    # CEM reads env state directly and only needs the current-step static map for the
+    # SDF -> take the horizon/scene dims off the class, not an instance
+    obs_src = CEMPlanner if is_cem else policy
+
     # DP is now trained on robot-frame trajectories too, so all full-obs planners use robot-frame
     obs_builder = ObsBuilder(
         occ_size=occ_cfg["local_map_pixel_width"],
         local_map_width=occ_cfg["local_map_width"],
-        k_nearest=(policy.k_nearest if needs_full_obs else 0),
-        n_obs_steps=(policy.n_obs_steps if needs_full_obs else 1),
+        k_nearest=(obs_src.k_nearest if needs_full_obs else 0),
+        n_obs_steps=(obs_src.n_obs_steps if needs_full_obs else 1),
         dilate_static=occ_cfg.get("dilate_static", False),
         robot_radius=cfg["robot"]["bumper_width"] / 2,
         # Required for the 3-channel segmented movable map [robot, target_box, goal_slot]
         goal_half_extent=cfg["box"]["length"] / 2.0,
         to_robot_frame=needs_full_obs,
     )
-    k_nearest = policy.k_nearest if needs_full_obs else 0
+    k_nearest = obs_src.k_nearest if needs_full_obs else 0
 
     if model_type == "compdiffuser":
         if n_comp is None:
@@ -1077,6 +1240,20 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     obs_dt = cfg["sim"]["obs_dt"]
     render_dt = 1.0 / cfg.get("render_fps", 30)
     frames_per_segment = int(round(obs_dt / render_dt))
+
+    # CEM needs env + a rollout controller + frames_per_segment, so it's built here
+    # rather than in the model-loading block above
+    if is_cem:
+        policy = CEMPlanner(
+            env=env, eval_cfg=eval_cfg, controller_cls=PositionController,
+            cfg=cfg, frames_per_segment=frames_per_segment,
+            obs_builder=obs_builder,
+            n_samples=cem_n_samples, n_iters=cem_n_iters, n_elite=cem_n_elite,
+            nav_mode=cem_nav_mode, device=device,
+        )
+        print(f"CEM: n_samples={cem_n_samples}, n_iters={cem_n_iters}, "
+              f"n_elite={cem_n_elite}, nav_mode={cem_nav_mode}, "
+              f"rollouts/plan={cem_n_samples * cem_n_iters}")
     # OLD: gated the episode timeout solely on plan_step. one plan_step is
     # very different work across methods (CompDiffuser's max_segments scales
     # with L_total = n_comp * t_max - (n_comp-1) * h_o, while interleave /
@@ -1113,6 +1290,9 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                 "n_comp": n_comp, "b_s": b_s, "top_n": top_n,
                 "probe_b_s": probe_b_s, "cfg_scale": cfg_scale,
                 "env_label": env_cls.ENV_LABEL,
+                "n_goals": env.n_goals,  # per-episode total boxes/goals
+                "wedge_window_steps": WEDGE_WINDOW_STEPS,
+                "wedge_pinned_frac": WEDGE_PINNED_FRAC,
                 "env_width": env.env_width, "env_height": env.env_height,
                 "occ_ppm": obs_builder.occ_ppm,
                 "robot_radius_m": cfg["robot"]["bumper_width"] / 2,
@@ -1178,6 +1358,10 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
 
         if needs_full_obs:
             obs_builder.reset()
+
+        cem_nfe_total = 0
+        if is_cem:
+            policy.reset()  # drop warm-start mean across episodes
 
         current_box_idx = None
         current_goal_idx = None
@@ -1361,6 +1545,21 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                     obs['goal_pose'] = (torch.from_numpy(goal_rf_np)
                                         .unsqueeze(0)
                                         .to(obs['goal_pose'].device))
+
+            # CEM: no normalizer, no learned model -> plans in world frame straight
+            # off the obs. Sits inside the same _t0_inf window as every other method
+            # so the recorded latency is directly comparable.
+            if is_cem:
+                _t0_inf = time.perf_counter()
+                future_np, cem_info = policy.plan(
+                    obs=obs, box_idx=current_box_idx,
+                    skill_token=skill_token, rng=cem_rng,
+                )
+                if recorder is not None:
+                    recorder.log_inference_ms((time.perf_counter() - _t0_inf) * 1000.0)
+                cem_nfe_total += cem_info['nfe']
+                env.debug_no_guidance_path = None
+            elif needs_full_obs:
                 norm = policy.normalizer.normalize({
                     'robot_traj': obs['robot_history'],
                     'target_traj': obs['target_history'],
@@ -1612,14 +1811,23 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                         done = True
                         break
 
+        # classify before the recorder block so it prints even w/o a recorder
+        termination = env.classify_termination(success)
+
         if success:
             successes += 1
             results.append(1)
             print(f"  Episode {ep + 1}/{n_episodes}: SUCCESS (plan steps: {plan_step})")
         else:
             results.append(0)
-            reason = "discard" if env.episode_discard else "timeout"
-            print(f"  Episode {ep + 1}/{n_episodes}: FAIL ({reason})")
+            print(f"  Episode {ep + 1}/{n_episodes}: FAIL ({termination})")
+
+        # hardware-independent compute measure -> a reviewer can't argue this away
+        # with "just parallelize the rollouts" the way they can with wall-clock.
+        # counted in env.step() equivalents, so directly comparable to step_count.
+        if is_cem:
+            print(f"    CEM forward-model calls (env.step equivalents): "
+                  f"{cem_nfe_total:,}  vs executed env steps {env.step_count:,}")
 
         if recorder is not None:
             _capture_placements()  # defensive: catch any placement not yet snapshotted
@@ -1652,6 +1860,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
             recorder.end_episode(
                 success=success,
                 failure_mode=failure_mode,
+                termination=termination,
                 steps=env.step_count,
                 total_robot_dist=total_robot_dist,
                 boxes_placed=len(env.placed_boxes),
@@ -1759,6 +1968,9 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
                 "seed": seed,
                 "assignment_strategy": assignment_strategy,
                 "env_label": env_cls.ENV_LABEL,
+                "n_goals": env.n_goals,  # per-episode total boxes/goals
+                "wedge_window_steps": WEDGE_WINDOW_STEPS,
+                "wedge_pinned_frac": WEDGE_PINNED_FRAC,
                 "env_width": env.env_width, "env_height": env.env_height,
                 "occ_ppm": obs_builder_for_spl.occ_ppm,
                 "robot_radius_m": sam_cfg["robot"]["bumper_width"] / 2,
@@ -1946,14 +2158,16 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
                 print(f"  !!! Placed box disturbed, episode discarded")
                 done = True
 
+        # classify before the recorder block so it prints even w/o a recorder
+        termination = env.classify_termination(success)
+
         if success:
             successes += 1
             results.append(1)
             print(f"  Episode {ep + 1}/{n_episodes}: SUCCESS (plan steps: {plan_step})")
         else:
             results.append(0)
-            reason = "discard" if env.episode_discard else "timeout"
-            print(f"  Episode {ep + 1}/{n_episodes}: FAIL ({reason})")
+            print(f"  Episode {ep + 1}/{n_episodes}: FAIL ({termination})")
 
         if recorder is not None:
             _capture_placements()
@@ -1986,6 +2200,7 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
             recorder.end_episode(
                 success=success,
                 failure_mode=failure_mode,
+                termination=termination,
                 steps=env.step_count,
                 total_robot_dist=total_robot_dist,
                 boxes_placed=len(env.placed_boxes),
@@ -2011,9 +2226,10 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
 def make_eval_parser(description="Multi-box push test"):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--model_type", type=str,
-                        choices=["interleave", "sequential", "joint", "joint_guided", "compdiffuser", "sam", "Diffusion Policy"],
+                        choices=["interleave", "sequential", "joint", "joint_guided", "compdiffuser", "sam", "Diffusion Policy", "cem"],
                         required=True)
-    parser.add_argument("--ckpt_path", type=str, required=True)
+    # ! not required for --model_type cem -> it has no checkpoint. validated in run_from_args
+    parser.add_argument("--ckpt_path", type=str, default=None)
     parser.add_argument("--n_episodes", type=int, default=5)
     parser.add_argument("--render", action="store_true", help="Show pygame rendering")
     parser.add_argument("--apply_guidance", action="store_true", default=False, help="applies guidance based sampling (interleave/sequential only)")
@@ -2046,6 +2262,20 @@ def make_eval_parser(description="Multi-box push test"):
     parser.add_argument("--sam_cfg_path", type=str, default=None,
                         help="sam: path to SAM env config yaml (obs/action geometry + "
                              "controller params). Defaults to envs_training/training_SAM_policy/config.yaml.")
+    # cem-only
+    parser.add_argument("--cem_n_samples", type=int, default=64,
+                        help="cem: population size per iteration.")
+    parser.add_argument("--cem_n_iters", type=int, default=4,
+                        help="cem: refit iterations per plan. rollouts/plan = n_samples * n_iters.")
+    parser.add_argument("--cem_n_elite", type=int, default=8,
+                        help="cem: # of lowest-cost samples refit each iteration.")
+    parser.add_argument("--cem_nav_mode", type=str, choices=["guide", "cem"], default="guide",
+                        help="cem: NavigateTo handling. 'guide' = scripted guide policy "
+                             "(ported from SAMPolicy/guide_policy.py) picks the target "
+                             "pose, routed via SPFA so it is obstacle aware -> CEM owns "
+                             "only the push and nav is privileged. 'cem' = CEM drives "
+                             "nav too via reach_cost, no hand-designed navigator at "
+                             "all. Report both.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--eval_out_dir", type=str, default=None,
                         help="If set, record per-episode metrics to this dir")
@@ -2061,6 +2291,9 @@ def run_from_args(env_cls):
             "--apply_guidance is set but --guidance_method was not provided. "
             "Pass --guidance_method dps or --guidance_method mpgd."
         )
+
+    if args.model_type != "cem" and args.ckpt_path is None:
+        raise ValueError(f"--ckpt_path is required for --model_type {args.model_type}")
 
     evaluate(
         env_cls=env_cls,
@@ -2082,4 +2315,8 @@ def run_from_args(env_cls):
         guidance_method=args.guidance_method,
         sam_cfg_path=args.sam_cfg_path,
         eval_out_dir=args.eval_out_dir,
+        cem_n_samples=args.cem_n_samples,
+        cem_n_iters=args.cem_n_iters,
+        cem_n_elite=args.cem_n_elite,
+        cem_nav_mode=args.cem_nav_mode,
     )
