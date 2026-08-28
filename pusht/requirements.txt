@@ -1,0 +1,17 @@
+numpy
+torch
+torchvision
+diffusers
+einops
+zarr
+numcodecs
+tensorboard
+tqdm
+scipy
+matplotlib
+# lerobot
+# gym-pusht
+pymunk
+pygame
+gymnasium
+numba
