@@ -5,8 +5,8 @@
 #SBATCH --tasks-per-node=2
 #SBATCH --gres=gpu:2
 #SBATCH --cpus-per-task=8
-#SBATCH --mem=32G
-#SBATCH --time=30:00:00
+#SBATCH --mem=30G
+#SBATCH --time=10:00:00
 #SBATCH --mail-user=l2pharan@uwaterloo.ca
 #SBATCH --mail-type=ALL
 
@@ -33,8 +33,8 @@ echo "=================="
 REPO_ROOT="$SLURM_SUBMIT_DIR"  # project root (submit from Causal_Diffusion_Planner/)
 PKG_DIR="$SLURM_SUBMIT_DIR"
 
-# ! which planner to train -> interleave or joint
-PLANNER="interleave"
+# ! which planner to train -> interleave, joint or adaptive
+PLANNER="adaptive"
 
 cd $SLURM_SUBMIT_DIR
 
@@ -97,7 +97,6 @@ srun python3 -u "$TRAIN_SCRIPT" \
     --npz_path "$NPZ_PATH" \
     --log_dir "$RUN_DIR" \
     --ckpt_dir "$CKPT_DIR" \
-    --gate_robot_cond \
     --train_DDP
 
 echo "Done"

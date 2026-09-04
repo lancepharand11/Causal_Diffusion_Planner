@@ -1,4 +1,5 @@
 import argparse
+import dataclasses
 import os
 import numpy as np
 import torch
@@ -8,11 +9,25 @@ import torch.distributed as dist
 from pusht.pusht_diff_core import ModelConfig, TrainConfig
 from pusht.interleave_diff import InterleaveDiffusionPlanner
 from pusht.joint_diff import JointDiffusionPlanner
+from pusht.adaptive_DF import (
+    PushTAdaptiveDiffForce,
+    ModelConfig as AdaptiveModelConfig,
+    TrainConfig as AdaptiveTrainConfig,
+)
 
 
 PLANNERS = {
     "interleave": InterleaveDiffusionPlanner,
     "joint": JointDiffusionPlanner,
+    "adaptive": PushTAdaptiveDiffForce,
+}
+
+# ! adaptive_DF carries its own configs -> no gate_robot_cond on the model side (k_r
+# replaces it) and no phase_b_cond_* on the train side (no proxy conditioning to anneal)
+CONFIGS = {
+    "interleave": (ModelConfig, TrainConfig),
+    "joint": (ModelConfig, TrainConfig),
+    "adaptive": (AdaptiveModelConfig, AdaptiveTrainConfig),
 }
 
 
@@ -132,9 +147,14 @@ def main():
         print(f"[Config] planner={args.planner}, npz_path={args.npz_path}")
         print(f"[Config] n_obs_steps={args.n_obs_steps}, n_future_steps={args.n_future_steps}")
         print(f"[Arch config] num_layers={args.num_layers}, num_heads={args.num_heads}, embedding_dim={args.embedding_dim}")
-        print(f"[Arch config] gate_robot_cond={args.gate_robot_cond}")
+        if args.planner == "adaptive":
+            print("[Arch config] per-token noise levels (k_r, k_o), one pass, no phase gate")
+        else:
+            print(f"[Arch config] gate_robot_cond={args.gate_robot_cond}")
 
-    model_cfg = ModelConfig(
+    ModelCfg, TrainCfg = CONFIGS[args.planner]
+
+    model_kwargs = dict(
         embedding_dim=args.embedding_dim,
         num_heads=args.num_heads,
         num_layers=args.num_layers,
@@ -143,12 +163,16 @@ def main():
         n_future_steps=args.n_future_steps,
         robot_pose_dim=args.robot_pose_dim,
         t_pose_dim=args.t_pose_dim,
-        gate_robot_cond=args.gate_robot_cond,
         num_train_timesteps=args.scheduler_steps,
         beta_schedule=args.scheduler_beta_schedule,
     )
+    # ! adaptive has no such field -> k_r carries what the gate used to
+    if any(f.name == "gate_robot_cond" for f in dataclasses.fields(ModelCfg)):
+        model_kwargs["gate_robot_cond"] = args.gate_robot_cond
 
-    train_cfg = TrainConfig(
+    model_cfg = ModelCfg(**model_kwargs)
+
+    train_cfg = TrainCfg(
         npz_path=args.npz_path,
         num_epochs=args.epochs,
         batch_size=args.batch_size,

@@ -36,13 +36,15 @@ class ModelConfig:
     n_future_steps: int = 14
     # pose dims
     robot_pose_dim: int = 2  # holonomic agent -> no heading to predict
-    t_pose_dim: int = 16  # 8 keypoints of the T block
+    t_pose_dim: int = 16
     
     # ! NEW: phase B robot conditioning gate -> blends robot tokens toward null_robot by alpha_bar(t)
-    gate_robot_cond: bool = False
+    gate_robot_cond: bool = True  # NOTE: only used in interleave
     # noise scheduler (baked in at train time, must match at eval)
     num_train_timesteps: int = 1000
     beta_schedule: str = "squaredcos_cap_v2"
+    # ! lives here so it is SAVED with the weights and restored by from_checkpoint
+    prediction_type: str = "v_prediction"
 
 
 @dataclass
@@ -57,31 +59,34 @@ class PushTEvalConfig:
 
     # guidance window. Active for t in [end_t, start_t) under MPGD
     #   -> for DPS only the start gate is used
-    guidance_start_frac: float = 0.14
+    guidance_start_frac: float = 0.05
     guidance_end_frac: float = 0.0
 
     guidance_scale: float = 0.001  # backup if a c_i is None
     cost_tol: float = 5e-4  # skip a term below this -> avoids normalizing pure noise
-    debug: bool = False
+    debug: bool = True
 
     # user set tuning weights
-    c_place: Optional[float] = 0.004
-    c_pred: Optional[float] = 0.002
-    # ! retreat is the term carrying the guided gains -> every run that weakened it
-    # (c_retreat=0, or c_align/r_placed lowered) lost episodes. prev: 0.008
-    c_retreat: Optional[float] = 0.016
+    c_place: Optional[float] = 0.025  # prev: 0.025 centroid translation
+    c_rot: Optional[float] = 0.0  # prev: 0.025 endpoint rotation
+    c_pred: Optional[float] = 0.013  # prev: 0.013
+    c_retreat: Optional[float] = 0.0  # prev: 0.051
 
     # ! all lengths in PIXELS. T extent = 141.5 px, agent radius = 15 px
     # placement (C_place)
     r_g: float = 80.0  # near-goal slot -> shaping switches on inside this
-    alpha: float = 0.2
-    w_under: float = 0.2
-    delta: float = 5.0
+    alpha: float = 10.0
+    w_under: float = 75.0
+    delta: float = 38.0
+    # rotation (C_rot)
+    theta_g: float = 0.524  # 30 deg. beyond this a turn isn't reachable in one horizon
     # mode indicators
     c_align: float = 0.5  # ! NOT the mobile robots 0.866
-    r_placed: float = 4.0  # ~0.90 coverage -> already_placed engages before the threshold
+    r_contact: float = 30.0  # agent within this of the T's surface counts as in contact
+    # spec: "use the goal tolerance here". PushT's is coverage 0.95 = 1.88 px translation
+    r_placed: float = 3.5  # prev: 1.88
     # retreat (C_retreat)
-    r_clear: float = 40.0
+    r_clear: float = 75.0
 
 
 @dataclass
@@ -101,6 +106,12 @@ class TrainConfig:
     val_ratio: float = 0.1
     seed: int = 42
     pin_memory: bool = True
+    
+    # phase B conditioning schedule 
+    # NOTE: annealing off's if p_hat_final = 0
+    phase_b_cond_warmup_steps: int = 3000
+    phase_b_cond_anneal_steps: int = 8000  # linear ramp of p_hat after warmup 
+    phase_b_cond_p_hat_final: float = 0.0  # steady state prob of using x0_hat over proxy 
 
 
 class PushTDiffusionBase:
@@ -109,9 +120,9 @@ class PushTDiffusionBase:
 
     Everything the model consumes is prepared by the dataset (robot frame, unnormalized)
         - robot_traj: (T, 2) agent xy
-        - target_traj: (T, 16) block keypoints
-        - block_kp: (16,) block keypoints at obs_step
-        - kp_disp: (16,) goal_kp - block_kp
+        - target_traj: (T, 16) block keypoints -> the DIFFUSION TARGET
+        - block_kp: (16,) block keypoints at obs_step -> conditioning, per keypoint
+        - kp_disp: (16,) goal_kp - block_kp -> conditioning, per keypoint
         - dist: (1,) centroid distance
 
     Subclasses implement sample_future_poses and _phase_b_robot_window_for_loss
@@ -153,6 +164,9 @@ class PushTDiffusionBase:
         self.num_inference_steps = num_inference_steps
         self.ddim_eta = ddim_eta
         self.seed = seed
+        
+        self.prediction_type = model_cfg.prediction_type
+        self.train_cfg = None
 
         # guidance knobs -> only read when sample_future_poses runs with apply_guidance
         self.eval_cfg = eval_cfg if eval_cfg is not None else PushTEvalConfig()
@@ -164,7 +178,7 @@ class PushTDiffusionBase:
             num_train_timesteps=model_cfg.num_train_timesteps,
             beta_schedule=model_cfg.beta_schedule,
             clip_sample=False,
-            prediction_type="epsilon",
+            prediction_type=self.prediction_type,
         )
 
         self.normalizer = LinearNormalizer()
@@ -259,10 +273,20 @@ class PushTDiffusionBase:
             return None
         return self.noise_scheduler.alphas_cumprod.to(self.device)[timesteps]
 
-    @staticmethod
-    def tweedie_x0(x_t, eps, alpha_bar):
-        """Clean estimate from the current noisy sample + predicted noise"""
-        return (x_t - (1.0 - alpha_bar).sqrt() * eps) / alpha_bar.sqrt()
+
+    def tweedie_x0(self, x_t, eps, alpha_bar, v_pred=None):
+        """
+        Clean estimate of x_0
+        """
+        if self.prediction_type == "epsilon":
+            x_0 = (x_t - (1.0 - alpha_bar).sqrt() * eps) / alpha_bar.sqrt()
+        elif self.prediction_type == "v_prediction" and v_pred is not None:
+            x_0 = alpha_bar.sqrt() * x_t - (1.0 - alpha_bar).sqrt() * v_pred
+        else:
+            raise ValueError("Invalid v pred or pred type")
+        
+        return x_0
+
 
     def normalize_batch(self, batch):
         """
@@ -277,7 +301,7 @@ class PushTDiffusionBase:
         })
 
     # ********* loss *********
-    def compute_loss(self, batch, model=None):
+    def compute_loss(self, batch, model=None, global_step: int = 0):
         device = self.device
 
         if model is None:
@@ -309,45 +333,91 @@ class PushTDiffusionBase:
 
         robot_window = torch.cat([robot_hist, robot_noised], dim=1)  # (B, T, 2)
         obj_window = torch.cat([obj_hist, obj_noised], dim=1)  # (B, T, 16)
+        
+        if self.JOINT:
+            with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
+                robot_pred, obj_pred = model(
+                    robot_window=robot_window,
+                    t_block_window=obj_window,
+                    diffusion_t=timesteps,
+                    kp_disp_vec=kp_disp,
+                    block_kp_rf=block_kp,
+                    dist=dist,
+                    robot_window_for_phase_b=None,
+                    robot_gate=self.robot_gate(timesteps),
+                    joint=self.JOINT
+                )
+        else:
+            alpha_bar = self.noise_scheduler.alphas_cumprod.to(self.device)[timesteps].reshape(B, 1, 1)
 
-        robot_cond_window = None
-        if not self.JOINT:
+            # ! DDP has wrapper
+            core = model.module if isinstance(model, DDP) else model
+            with torch.no_grad():
+                with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
+                    robot_out = core.forward_phase(
+                        robot_window, timesteps, kp_disp, block_kp, dist, phase="A",
+                    )[:, To:].float()
+                if self.prediction_type == "v_prediction":
+                    robot_x0_hat = self.tweedie_x0(robot_noised, None, alpha_bar, v_pred=robot_out)
+                else:
+                    robot_x0_hat = self.tweedie_x0(robot_noised, robot_out, alpha_bar)
+
             robot_cond_window = self._phase_b_robot_window_for_loss(
                 robot_hist=robot_hist,
                 robot_future_clean=robot_future_clean,
                 robot_eps=robot_eps,
                 timesteps=timesteps,
+                robot_x0_hat=robot_x0_hat,
+                global_step=global_step
             )
+
+            # one forward through the wrapper -> both phases, gradients synced
+            with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
+                robot_pred, obj_pred = model(
+                    robot_window=robot_window,
+                    t_block_window=obj_window,
+                    diffusion_t=timesteps,
+                    kp_disp_vec=kp_disp,
+                    block_kp_rf=block_kp,
+                    dist=dist,
+                    robot_window_for_phase_b=robot_cond_window,
+                    robot_gate=self.robot_gate(timesteps),
+                    joint=False,
+                )
 
         with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
-            robot_pred, obj_pred = model(
-                robot_window=robot_window,
-                t_block_window=obj_window,
-                diffusion_t=timesteps,
-                kp_disp_vec=kp_disp,
-                block_kp_rf=block_kp,
-                dist=dist,
-                robot_window_for_phase_b=robot_cond_window,
-                robot_gate=self.robot_gate(timesteps),
-                joint=self.JOINT
-            )
+            if self.prediction_type == "v_prediction":
+                robot_target = self.noise_scheduler.get_velocity(robot_future_clean, robot_eps, timesteps)
+                obj_target = self.noise_scheduler.get_velocity(obj_future_clean, obj_eps, timesteps)
+                
+                robot_se_per_feat = (robot_pred[:, To:] - robot_target) ** 2
+                obj_se_per_feat = (obj_pred[:, To:] - obj_target) ** 2
 
-            # per-feature SE for robot (B, Ta, 2) -> kept un-reduced so can log per feature
-            robot_se_per_feat = (robot_pred[:, To:] - robot_eps) ** 2
-            obj_se_per_feat = (obj_pred[:, To:] - obj_eps) ** 2
+                robot_loss = robot_se_per_feat.mean()
+                obj_loss = obj_se_per_feat.mean()
+                loss = robot_loss + obj_loss
 
-            robot_loss = robot_se_per_feat.mean()
-            obj_loss = obj_se_per_feat.mean()
-            loss = robot_loss + obj_loss
+                robot_loss_per_feat = robot_se_per_feat.mean(dim=(0, 1))
+            else:
+                # per-feature SE for robot (B, Ta, 2) -> kept un-reduced so can log per feature
+                robot_se_per_feat = (robot_pred[:, To:] - robot_eps) ** 2
+                obj_se_per_feat = (obj_pred[:, To:] - obj_eps) ** 2
 
-            robot_loss_per_feat = robot_se_per_feat.mean(dim=(0, 1))
+                robot_loss = robot_se_per_feat.mean()
+                obj_loss = obj_se_per_feat.mean()
+                loss = robot_loss + obj_loss
+
+                robot_loss_per_feat = robot_se_per_feat.mean(dim=(0, 1))
 
         return loss, robot_loss, obj_loss, robot_loss_per_feat
 
     # ********* training *********
     def train_diffusion(self, cfg: TrainConfig):
         os.makedirs(cfg.ckpt_dir, exist_ok=True)
-
+        
+        self.train_cfg = cfg
+        global_step = 0 
+        
         train_ds = PushTDataset(
             npz_path=cfg.npz_path,
             horizon=self.horizon,
@@ -419,7 +489,7 @@ class PushTDiffusionBase:
 
             for batch in train_dataloader:
                 batch = dict_apply(batch, lambda t: t.to(self.device, non_blocking=True))
-                loss, robot_loss, obj_loss, robot_loss_per_feat = self.compute_loss(batch)
+                loss, robot_loss, obj_loss, robot_loss_per_feat = self.compute_loss(batch, global_step=global_step)
 
                 loss.backward()
                 optimizer.step()
@@ -491,8 +561,8 @@ class PushTDiffusionBase:
         val_ema_losses = []
         for vbatch in val_dataloader:
             vbatch = dict_apply(vbatch, lambda t: t.to(self.device, non_blocking=True))
-            vloss, _, _, _ = self.compute_loss(vbatch)
-            vloss_ema, _, _, _ = self.compute_loss(vbatch, model=self.ema_model)
+            vloss, _, _, _ = self.compute_loss(vbatch, global_step=10**6)  # big num so not in warmup
+            vloss_ema, _, _, _ = self.compute_loss(vbatch, model=self.ema_model, global_step=10**6)
             val_losses.append(float(vloss.detach().cpu()))
             val_ema_losses.append(float(vloss_ema.detach().cpu()))
 

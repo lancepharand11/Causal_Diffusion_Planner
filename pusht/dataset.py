@@ -13,7 +13,82 @@ from trajectory_planner.planner_components.normalizer import LinearNormalizer
 from einops import rearrange
 
 
-def sample_to_data(agent_pos_window, keypoints_window, goal_kp, obs_step, action_window=None) -> dict:
+def kp_to_pose(kp, canon_kp):
+    """
+    Keypoints -> the T's 3 real DoF. The block is rigid with a fixed size, so only need a pose
+
+    ! the angle is ABSOLUTE, measured against canon_kp = the T at gym_pusht's own zero
+    angle. NOT relative to the goal -> block and goal live in one common frame. The agent
+    frame is translation-only, so the angle is identical in world and agent frames and
+    only the centroid needs shifting
+
+    args:
+        kp: (..., 2N) keypoints. Pass AGENT-FRAME keypoints to get an agent-frame centroid
+        canon_kp: (2N,) the T at angle 0
+
+    returns: (..., 4) [x, y, cos, sin]. cos/sin rather than the angle itself so there is
+             no wrap at +-pi for the model to regress across
+    """
+    q = canon_kp.reshape(-1, 2)
+    q = q - q.mean(axis=0)
+    p = kp.reshape(*kp.shape[:-1], -1, 2)
+    cent = p.mean(axis=-2)
+    d = p - cent[..., None, :]
+
+    dot = (d * q).sum(axis=(-2, -1))
+    crs = (q[:, 0] * d[..., 1] - q[:, 1] * d[..., 0]).sum(axis=-1)  # q x d
+    n = np.sqrt(dot ** 2 + crs ** 2)
+    n = np.where(n < 1e-8, 1.0, n)
+    return np.concatenate([cent, (dot / n)[..., None], (crs / n)[..., None]],
+                          axis=-1).astype(np.float32)
+
+
+def pose_to_kp(pose, canon_kp):
+    """
+    Inverse of kp_to_pose. Keypoints come back in whatever frame the pose centroid is in
+
+    args:
+        pose: (..., 4) [x, y, cos, sin]
+        canon_kp: (2N,) the T at angle 0
+
+    returns: (..., 2N) keypoints
+    """
+    q = canon_kp.reshape(-1, 2)
+    q = q - q.mean(axis=0)
+    cent, c, s = pose[..., :2], pose[..., 2], pose[..., 3]
+    n = np.sqrt(c ** 2 + s ** 2)  # ! renormalize -> the model's cos/sin need not be unit
+    n = np.where(n < 1e-8, 1.0, n)
+    c, s = (c / n)[..., None], (s / n)[..., None]
+
+    x = c * q[:, 0] - s * q[:, 1]
+    y = s * q[:, 0] + c * q[:, 1]
+    return (np.stack([x, y], axis=-1) + cent[..., None, :]).reshape(
+        *pose.shape[:-1], -1).astype(np.float32)
+
+
+def read_canon_kp(npz, goal_kp):
+    """
+    (16,) float32, the T at gym_pusht's zero angle -> the absolute reference every angle
+    (block and goal alike) is measured against
+
+    args:
+        npz: an already opened np.load handle
+        goal_kp: (16,) world frame, used only for the fallback
+    """
+    if "canon_kp" in npz:
+        return npz["canon_kp"].astype(np.float32)
+
+    # ! older npz has no canon_kp -> derive it. The goal sits at exactly +45.000 deg
+    # against the env's zero angle, so rotate it back by -45 to recover the ref
+    g = goal_kp.reshape(-1, 2)
+    g = g - g.mean(axis=0)
+    c, s = np.cos(-np.pi / 4.0), np.sin(-np.pi / 4.0)
+    return np.stack([c * g[:, 0] - s * g[:, 1],
+                     s * g[:, 0] + c * g[:, 1]], axis=-1).reshape(-1).astype(np.float32)
+
+
+def sample_to_data(agent_pos_window, keypoints_window, goal_kp, obs_step,
+                   action_window=None, canon_kp=None) -> dict:
     """
     Single definition of the obs -> model input transform. The dataset and the rollout
     both call this
@@ -24,15 +99,19 @@ def sample_to_data(agent_pos_window, keypoints_window, goal_kp, obs_step, action
         obs_step: index of "now" in the window -> n_obs - 1
         action_window: (T, 2) commanded agent xy, world. Training only -> the rollout has
                        history but no future to predict, so it leaves this None
+        canon_kp: (16,) the T at angle 0. Only for the pose target, which is off
 
     returns:
       diffusion targets
-        robot_traj  (T, 2)  robot frame. history = OBSERVED agent xy, future = COMMANDED actions. 
+        robot_traj  (T, 2)  robot frame. history = OBSERVED agent xy, future = COMMANDED actions.
         target_traj  (T, 16)  block keypoints, robot frame
       conditioning @ obs_step
         block_kp  (16,)  block keypoints  -> cross-attn tokens
         kp_disp  (16,)  goal_kp - block_kp -> cross-attn tokens
         dist  (1,)  |goal_centroid - block_centroid| -> adaLN
+        dist_rb  (1,)  |block_centroid - agent| -> adaLN. ! adaptive_DF only, the two
+                 phase planners ignore it. Tells the model how far the push is from
+                 starting, which is what its object noise schedule keys off
       bookkeeping
         robot_pos  (2,)  [x, y] WORLD, not a model input. The rollout adds this back to
                    a predicted waypoint to get the world frame action
@@ -60,14 +139,22 @@ def sample_to_data(agent_pos_window, keypoints_window, goal_kp, obs_step, action
     diff = goal_kp.reshape(-1, 2).mean(axis=0) - block_kp.reshape(-1, 2).mean(axis=0)
     dist = np.linalg.norm(x=diff)
 
+    # ! NEW: agent -> block centroid. Same units as dist, and frame independent (the agent
+    # frame is translation only) so it is identical in world and robot frame
+    diff_rb = block_kp.reshape(-1, 2).mean(axis=0) - robot_xy
+    dist_rb = np.linalg.norm(x=diff_rb)
+
     block_kp_rf = (block_kp.reshape(-1, 2) - robot_xy).reshape(-1)
 
     return {
        "robot_traj": robot_traj_rf,
+       # OLD: pose target -> cos/sin dims took 2x the loss weight and starved the agent head
+       # "target_traj": kp_to_pose(target_traj_rf, canon_kp),
        "target_traj": target_traj_rf,
        "block_kp": block_kp_rf,
        "kp_disp": kp_disp,
        "dist": np.array([dist], dtype=np.float32),
+       "dist_rb": np.array([dist_rb], dtype=np.float32),
        "robot_pos": robot_xy
     }
 
@@ -101,7 +188,7 @@ class PushTDataset(torch.utils.data.Dataset):
 
         # no zarr for this since dataset is small
         self.replay_buffer = ReplayBuffer.create_empty_numpy()
-        self.all_eps, self.goal_kp = self._load_episodes(npz_path)
+        self.all_eps, self.goal_kp, self.canon_kp = self._load_episodes(npz_path)
         for ep in self.all_eps:
             self.replay_buffer.add_episode(ep)
 
@@ -133,6 +220,8 @@ class PushTDataset(torch.utils.data.Dataset):
                 keypoints: (L, 16)
                 action: (L, 2)
             goal_kp: (16,) float32, world frame. Fixed at [256, 256, pi/4] in all 206 demos
+            canon_kp: (16,) float32, the T at gym_pusht's zero angle -> the absolute
+                      reference the block's angle is measured against
         """
         d = np.load(npz_path)
 
@@ -152,7 +241,9 @@ class PushTDataset(torch.utils.data.Dataset):
             })
             start = end
 
-        return eps, d["goal_kp"].astype(np.float32)
+        goal_kp = d["goal_kp"].astype(np.float32)
+
+        return eps, goal_kp, read_canon_kp(d, goal_kp)
 
     def get_validation_dataset(self):
         val_set = copy.copy(self)
@@ -165,7 +256,7 @@ class PushTDataset(torch.utils.data.Dataset):
         )
         return val_set
 
-    def get_normalizer(self, mode='limits', n_windows=10000, **kwargs):
+    def get_normalizer(self, mode='gaussian', n_windows=10000, **kwargs):
         """
         Fit on robot frame quantities 
         """
@@ -176,13 +267,13 @@ class PushTDataset(torch.utils.data.Dataset):
         robot_traj_all = []
         target_traj_all = []
         kp_disp_all = []
-        
+
         for idx in range(0, len(self.sampler), stride):
             sample = self._sample_to_data(self.sampler.sample_sequence(idx))
             robot_traj = sample["robot_traj"]  # (T, 2), robot
             target_traj = sample["target_traj"]  # (T, 16), robot
             kp_disp = sample["kp_disp"]  #  (16,) this is a delta and is frame ind ().
-            # dist = sample["dist"] 
+            # dist = sample["dist"]
             
             # T, kp = target_traj.shape
             
@@ -204,20 +295,24 @@ class PushTDataset(torch.utils.data.Dataset):
         robot_traj = robot_traj.reshape(-1, 1)
         target_traj = target_traj.reshape(-1, 1)
         kp_disp = kp_disp.reshape(-1, 1)
-        
-        # pooling kp_disp and target traj since block_kp + disp = goal kp (use same scale)
+
+        # pooling kp_disp and block_kp since block_kp + disp = goal kp (use same scale)
         pooled_kp = np.concatenate((target_traj, kp_disp), axis=0)
-    
+
         normalizer = LinearNormalizer()
         normalizer.fit({
             "robot_traj": robot_traj,
             "target_traj": pooled_kp,
             "block_kp": pooled_kp,
             "kp_disp": pooled_kp,
-            "dist": pooled_kp
+            "dist": pooled_kp,
+            # ! dist_rb is (1,) like dist -> same single pooled scale, so both distances
+            # stay comparable to each other and to the keypoints. Offset zeroed below
+            # since both are magnitudes, not signed coords
+            "dist_rb": pooled_kp,
         }, last_n_dims=1, mode=mode)
-        
-        for key in ("kp_disp", "dist"):
+
+        for key in ("kp_disp", "dist", "dist_rb"):
             normalizer.params_dict[key]["offset"].data.zero_()
         
         return normalizer
@@ -232,6 +327,7 @@ class PushTDataset(torch.utils.data.Dataset):
             keypoints_window=sample["keypoints"],  # (T, 16) world
             goal_kp=self.goal_kp,
             obs_step=self.n_obs - 1,  # current step
+            canon_kp=self.canon_kp,
             action_window=sample["action"],  # (T, 2) world -> the future half of robot_traj
         )
 

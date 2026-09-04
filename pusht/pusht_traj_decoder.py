@@ -411,8 +411,6 @@ class CausalTrajDecoder(nn.Module):
         self.phase_A_final_layer = FinalLayer(D, robot_pose_dim)
         self.phase_B_final_layer = FinalLayer(D, t_pose_dim)
         
-        self.null_robot = nn.Parameter(torch.zeros(D))
-        
         self._init_weights()
 
         n_params = sum(p.numel() for p in self.parameters())
@@ -530,9 +528,12 @@ class CausalTrajDecoder(nn.Module):
 
         args:
             - active_window: (B, T, pose_dim) -> [clean hist + noisy future traj] for robot OR object
-                            - NOTE: pose_dim varies here. xy is in obs-step robot frame.
-            - kp_disp_vec: (B, t_pose_dim) -> disp vector from the T block kp to the goal kp at obs_step
-            - block_kp_rf: (B, t_pose_dim) -> robot frame block pose at obs_step
+                            - NOTE: pose_dim varies here. robot_pose_dim=2, t_pose_dim=4
+                              ([x, y, cos, sin]). xy is in obs-step robot frame
+            - kp_disp_vec: (B, 2N) -> disp vector from the T block kp to the goal kp at obs_step
+            - block_kp_rf: (B, 2N) -> robot frame block keypoints at obs_step
+                          ! both are PER KEYPOINT (2N=16), NOT t_pose_dim -> the conditioning
+                            stays keypoint-wise so rotation is visible to it
             - dist: (B, 1) -> dist magnitude between centroid of t block and goal region
             - phase: "A" for robot and "B" for object
             - robot_window: (B, T, pose_dim) -> FOR PHASE B ONLY, this is the clean robot est (w/ past history)

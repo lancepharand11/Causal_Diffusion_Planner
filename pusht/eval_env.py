@@ -29,6 +29,7 @@ DEFAULT_CFG = {
     "n_action_steps": 4,  # of the Tp predicted waypoints, how many to execute before replanning
     "batch_size": 1,  # used during inference for denoising a batch of trajs
     "apply_guidance": False,
+    "score_only": False,  # rank the batch by cost, apply no gradient step
     "guidance_method": "dps",
     "num_episodes": 50,
     "max_steps": 300,
@@ -92,6 +93,7 @@ class PushTEval:
             eval_cfg=PushTEvalConfig(guidance_method=cfg["guidance_method"]),
         )
         self.apply_guidance = cfg["apply_guidance"]
+        self.score_only = cfg["score_only"]
 
         # ! horizon comes from the checkpoint, not the cfg -> a mismatch here is a silent
         # conditioning bug, not a crash
@@ -146,13 +148,14 @@ class PushTEval:
                 robot_pose=expand(to_dev(robot_xy)),
             )
 
-        robot_future, block_future, cost = self.planner.sample_future_poses(
+        robot_future, block_future, cost, sel_gap = self.planner.sample_future_poses(
             robot_history_norm=expand(norm["robot_traj"]),
             target_history_norm=expand(norm["target_traj"]),
             block_kp_norm=expand(norm["block_kp"]),
             kp_disp_norm=expand(norm["kp_disp"]),
             dist_norm=expand(norm["dist"]),
             apply_guidance=self.apply_guidance,
+            score_only=self.score_only,
             generator=generator,
             **world,
         )
@@ -160,12 +163,12 @@ class PushTEval:
         unnorm = self.planner.normalizer.unnormalize
         robot_traj_rf = unnorm({"robot_traj": robot_future})["robot_traj"].cpu()  # (B, Tp, 2)
         block_traj_rf = unnorm({"target_traj": block_future})["target_traj"].cpu()  # (B, Tp, 16)
-        
+
         spread = float(robot_traj_rf.std(dim=0).mean()) if B > 1 else 0.0
-        
+
         chosen_b = 0
-        if B > 1:
-            chosen_b = torch.argmin(cost, dim=0)
+        if B > 1 and cost is not None:  # joint returns no cost -> nothing to rank by
+            chosen_b = int(torch.argmin(cost, dim=0))
 
         # rigidity is translation invariant -> measure it in the robot frame, before the anchor
         dev = rigidity_dev(block_traj_rf[chosen_b], self.canon_d).numpy()
@@ -177,7 +180,7 @@ class PushTEval:
         # the agent lives in a 512 box -> a waypoint outside it is not a reachable target
         robot_wp = np.clip(robot_wp, 0.0, 512.0)
 
-        return robot_wp, block_pred, dev, spread
+        return robot_wp, block_pred, dev, spread, sel_gap
 
 
     def eval(self):
@@ -192,6 +195,9 @@ class PushTEval:
         pred_err = []  # predicted vs realized block keypoints over the executed steps, px
         pred_worst_over_mean = []
         plan_spread = []
+        # fractional cost gap between the selected plan and an average draw, per term.
+        # ~0 -> the cost can't tell the B sampled plans apart, so argmin is picking noise
+        sel_gaps = []
 
         for ep_num in range(self.cfg["num_episodes"]):
             # per episode seed -> reproducible, and 3 seeds means 3 runs of this script
@@ -208,14 +214,16 @@ class PushTEval:
 
             ep_cov = info.get("coverage", 0.0)
             ep_max_cov = ep_cov
-            ep_dev, ep_err, ep_wom, ep_spread = [], [], [], []
+            ep_dev, ep_err, ep_wom, ep_spread, ep_gap = [], [], [], [], []
             steps = 0
             term = False
 
             while steps < self.max_steps and not term:
-                robot_wp, block_pred, dev, spread = self._plan(generator)
+                robot_wp, block_pred, dev, spread, sel_gap = self._plan(generator)
                 ep_dev.append(dev)
                 ep_spread.append(spread)
+                if sel_gap is not None:
+                    ep_gap.append(sel_gap)
 
                 realized_kp = []
                 # receding horizon -> execute n_action_steps of Tp, rebuild obs, replan
@@ -252,10 +260,16 @@ class PushTEval:
             pred_err.append(float(np.mean(ep_err)))
             pred_worst_over_mean.append(float(np.mean(ep_wom)))
             plan_spread.append(float(np.mean(ep_spread)))
+            if ep_gap:
+                sel_gaps.append({k: float(np.mean([g[k] for g in ep_gap])) for k in ep_gap[0]})
 
+            gap_str = ""
+            if sel_gaps:
+                gap_str = " | sel gap " + " ".join(f"{k}={v:.3f}" for k, v in sel_gaps[-1].items())
             print(f"[ep {ep_num:03d}] coverage {ep_cov:.3f} | max {ep_max_cov:.3f} | "
                   f"{'SUCCESS' if success[-1] else 'fail'} | {steps} steps | "
-                  f"rigid dev {rigid_dev[-1]:.2f} px | pred err {pred_err[-1]:.2f} px", flush=True)
+                  f"rigid dev {rigid_dev[-1]:.2f} px | pred err {pred_err[-1]:.2f} px"
+                  + gap_str, flush=True)
 
         env.close()
 
@@ -273,6 +287,9 @@ class PushTEval:
             "pred_worst_over_mean": float(np.mean(pred_worst_over_mean)),
             "plan_spread_px": float(np.mean(plan_spread)),
         }
+        if sel_gaps:
+            results.update({f"sel_gap_{k}": float(np.mean([g[k] for g in sel_gaps]))
+                            for k in sel_gaps[0]})
         self._report(results, max_coverage)
         return results
 
@@ -298,7 +315,7 @@ class PushTEval:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Guidance-free rollout + coverage on pusht")
+    parser = argparse.ArgumentParser()
     for key, val in DEFAULT_CFG.items():
         if isinstance(val, bool):
             # ! store_true can't turn a True default off -> take an explicit value instead

@@ -39,15 +39,21 @@ class JointDiffusionPlanner(PushTDiffusionBase):
                             dist_norm: torch.Tensor,
                             use_ema: bool = True,
                             generator=None,
+                            **guidance_kwargs,
                             ):
         """
         Joint DDIM: at each step run forward_joint once and step both trajs together
             -> single denoiser pass per DDIM step (vs 2 in interleave)
 
-        args: same as interleave
+        args: same as interleave. guidance_kwargs (apply_guidance, score_only, the WORLD
+              poses) are accepted and IGNORED -> joint has no guidance path yet
 
-        returns: normalized -> robot_future (B, Tp, robot_pose_dim), block_future (B, Tp, t_pose_dim)
+        returns: normalized robot_future (B, Tp, robot_pose_dim),
+                 block_future (B, Tp, t_pose_dim), then cost/sel_gap as None so the
+                 rollout can unpack the same 4 values it gets from interleave
         """
+        if guidance_kwargs.get("apply_guidance"):
+            raise NotImplementedError("joint has no guidance path -> run it unguided")
         device = self.device
         model = self.ema_model if use_ema else self.model
         B = robot_history_norm.shape[0]
@@ -73,10 +79,10 @@ class JointDiffusionPlanner(PushTDiffusionBase):
                     kp_disp_norm, block_kp_norm, dist_norm,
                 )
 
-            robot_eps = robot_eps_full[:, To:].float()
-            block_eps = block_eps_full[:, To:].float()
+            robot_out = robot_eps_full[:, To:].float()
+            block_out = block_eps_full[:, To:].float()
 
-            robot_future = scheduler.step(robot_eps, timestep, robot_future, eta=self.ddim_eta).prev_sample
-            block_future = scheduler.step(block_eps, timestep, block_future, eta=self.ddim_eta).prev_sample
+            robot_future = scheduler.step(robot_out, timestep, robot_future, eta=self.ddim_eta).prev_sample
+            block_future = scheduler.step(block_out, timestep, block_future, eta=self.ddim_eta).prev_sample
 
-        return robot_future, block_future
+        return robot_future, block_future, None, None
