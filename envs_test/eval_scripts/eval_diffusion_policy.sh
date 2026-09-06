@@ -2,7 +2,7 @@
 #SBATCH --job-name=eval_dp
 #SBATCH --nodes=1
 #SBATCH --tasks-per-node=1
-#SBATCH --gres=gpu:1
+#SBATCH --gres=gpu:l40s:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
 #SBATCH --time=48:00:00
@@ -67,62 +67,48 @@ echo "======================="
 export PYTHONPATH="$REPO_ROOT:$PYTHONPATH"
 
 # ! update these
-CKPT="baselines/DiffusionPolicy/checkpoints_diffusion_policy/20260518-0122_no_resnet/epoch_0080.pt"
-TOLERANCES=(0.02)
+CKPT="multi_box_planner_ckpts/checkpoints_diffusion_policy/epoch_0060.pt"
+TOLERANCES=(0.04 0.02)
 
 N_EPISODES=50
-SEED=42
+SEEDS=(42 1000 2000)
 
-EVAL_ROOT="$SCRATCH/eval/diffusion_policy/fail_ablate/${SLURM_JOB_ID}"
-# OLD: 3 hand-designed fixed-layout test envs -> swapped for the 3 envs whose
-# goal layouts are sampled from BoxPushTrainingEnv (collector.py distribution).
 ENV_SCRIPTS=(
     "envs_test/cluster_delivery_env.py"
     "envs_test/pallet_staging_env.py"
     "envs_test/U_shape_env.py"
 )
-# OLD: started as envs 1-3 (mixed cluster/singleton) -> narrowed to env 4 only
-# (single all-singleton sample) -> now envs 4, 5, 6 (all-singleton variants
-# spanning loose/tight spacing, w/ and w/o central obstacle).
 # ENV_SCRIPTS=(
 #     "envs_test/training_dist_1_env.py"
-#     "envs_test/training_dist_3_env.py"
-#     "envs_test/training_dist_3_env.py"
-# )
-# ENV_SCRIPTS=(
-#     "envs_test/training_dist_4_env.py"
-# )
-# OLD: envs 4, 5, 6 (all-singleton variants) -> swapped for env 7 only
-# (loosest in-distribution layout, high-success reference for results table).
-# ENV_SCRIPTS=(
-#     "envs_test/training_dist_4_env.py"
-#     "envs_test/training_dist_5_env.py"
 #     "envs_test/training_dist_2_env.py"
+#     "envs_test/training_dist_3_env.py"
 # )
-# ENV_SCRIPTS=(
-#     "envs_test/training_dist_1_env.py"
-# )
+
 
 [ -z "$CKPT" ] && { echo "Set CKPT in the script (TODO/IMP)"; exit 1; }
 ls -l "$CKPT" || { echo "Missing ckpt: $CKPT"; exit 1; }
 
-for env_script in "${ENV_SCRIPTS[@]}"; do
-    env_name=$(basename "$env_script" .py)
-    out_dir="$EVAL_ROOT/${env_name}"
-    mkdir -p "$out_dir"
-    for tol in "${TOLERANCES[@]}"; do
-        echo "=== env=$env_name tol=$tol ==="
-        python3 -u "$env_script" \
-            --model_type "Diffusion Policy" \
-            --ckpt_path "$CKPT" \
-            --trained_ddp \
-            --n_episodes "$N_EPISODES" \
-            --goal_tolerance "$tol" \
-            --seed "$SEED" \
-            --assignment tsp \
-            --eval_out_dir "$out_dir" \
-            || echo "WARN: env=$env_name tol=$tol failed; continuing"
+for seed in "${SEEDS[@]}"; do
+    EVAL_ROOT="$SCRATCH/eval/diffusion_policy/${SLURM_JOB_ID}_seed${seed}"
+    for env_script in "${ENV_SCRIPTS[@]}"; do
+        env_name=$(basename "$env_script" .py)
+        out_dir="$EVAL_ROOT/${env_name}"
+        mkdir -p "$out_dir"
+        for tol in "${TOLERANCES[@]}"; do
+            echo "=== seed=$seed env=$env_name tol=$tol ==="
+            python3 -u "$env_script" \
+                --model_type "Diffusion Policy" \
+                --ckpt_path "$CKPT" \
+                --trained_ddp \
+                --n_episodes "$N_EPISODES" \
+                --goal_tolerance "$tol" \
+                --seed "$seed" \
+                --assignment tsp \
+                --eval_out_dir "$out_dir" \
+                --deterministic \
+                || echo "WARN: seed=$seed env=$env_name tol=$tol failed; continuing"
+        done
     done
 done
 
-echo "Done. Eval outputs under: $EVAL_ROOT"
+echo "Done. Eval outputs under: $SCRATCH/eval/diffusion_policy/${SLURM_JOB_ID}_seed*"

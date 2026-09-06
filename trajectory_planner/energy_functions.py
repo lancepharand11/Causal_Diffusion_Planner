@@ -19,13 +19,6 @@ from typing import Optional
 
 
 # helpers
-def tweedie_x0(x_t, eps_pred, alpha_bar_t):
-    """
-    One step clean est by Tweedie formula
-    """
-    return (x_t - (1 - alpha_bar_t).sqrt() * eps_pred) / alpha_bar_t.sqrt()
-
-
 def dps_normalize_grad(grad, eps: float = 1e-8):
     """
     Per-sample gradient-norm normalization
@@ -231,19 +224,18 @@ def build_sdf_robot_frame(static_occ,
     """
     Builds SDF (in meters) over the static obstacle set
 
-    Excludes a disk of radius goal_exclusion_radius around the goal so the
-    cost doesn't fight placement at the moment of arrival
-    
-    ! NOTE: previously-placed boxes are already baked into static_occ by the env
+    ! NOTE: previously-placed boxes are already baked into static_occ by the env,
+    and the goal-exclusion disk is already carved out of it upstream (dataset /
+    obs_builder), so this no longer carves its own
 
     args:
         - static_occ: (B, H, W) binary occupancy in the obs-step robot frame (1 = obstacle, 0 = free)
         - goal_world: (B, 2) goal xy in WORLD frame
         - robot_pose: (B, 3) [x, y, theta] in WORLD frame at obs_step
         - occ_size: H == W in pixels
-        - local_map_width: meters covered by the map 
-        - goal_exclusion_radius: meters. radius of the free-space disk painted
-                                 around the goal before EDT.
+        - local_map_width: meters covered by the map
+        - goal_exclusion_radius: unused, kept for signature compat. set the carve radius
+                                 on the Dataset / ObsBuilder instead
 
     returns: (B, 1, H, W) SDF in METERS, detached. positive in free space,
              negative inside obstacles (with magnitude = distance to nearest
@@ -257,24 +249,8 @@ def build_sdf_robot_frame(static_occ,
     assert H == W == occ_size, f"static_occ shape ({H},{W}) != occ_size ({occ_size})"
 
     ppm = float(occ_size) / float(local_map_width)
-    half = occ_size / 2.0
 
-    # goal in robot frame -> pixel
-    g_rf = _to_robot_frame_xy(goal_world, robot_pose[..., :2], robot_pose[..., 2])
-    g_col = (half + g_rf[..., 0] * ppm).round().long()
-    g_row = (half - g_rf[..., 1] * ppm).round().long()
-    rad_px = max(1, int(round(goal_exclusion_radius * ppm)))
-
-    # paint goal-exclusion disk as free
     occ = static_occ.detach().clone().bool()
-    if rad_px > 0:
-        ys = torch.arange(H, device=device)
-        xs = torch.arange(W, device=device)
-        yy, xx = torch.meshgrid(ys, xs, indexing='ij')  # (H, W)
-        for b in range(B):
-            cy, cx = g_row[b].item(), g_col[b].item()
-            disk = ((yy - cy).pow(2) + (xx - cx).pow(2)) <= (rad_px ** 2)
-            occ[b] = occ[b] & ~disk
 
     # Signed EDT: + outside obstacle and - inside so gradient now points toward the nearest free pixel (once sign flipped)
     occ_np = occ.cpu().numpy().astype(np.uint8)

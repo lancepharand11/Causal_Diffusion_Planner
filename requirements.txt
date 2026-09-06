@@ -1,5 +1,5 @@
 numpy
-matplotlib==3.7.5
+matplotlib
 scikit-image
 pyyaml
 tqdm
@@ -7,7 +7,7 @@ scipy
 networkx
 numba
 shapely
-pymunk==6.5.1
+pymunk
 torch
 torchvision
 gymnasium
@@ -18,3 +18,10 @@ opencv-python
 pynput
 git+https://github.com/rdesc/pydubins.git
 lkh
+diffusers
+einops
+zarr
+numcodecs
+transformers
+gym-pusht
+lerobot

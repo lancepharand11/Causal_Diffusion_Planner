@@ -59,6 +59,35 @@ def _rasterize_world_polygons(polygons_world, robot_xy, robot_angle,
     arr = pygame.surfarray.array3d(surf)
     return (arr[:, :, 0].T > 0).astype(np.uint8)
 
+def carve_goal_disk(occ, goal_world, robot_xy, robot_angle, occ_size, occ_ppm, radius_m):
+    """
+    Paint a free disk at the goal in a robot-centric occupancy grid.
+
+    Placed boxes are baked into static_map and their c-space bleeds into the goal slot,
+    so without this the model reads its own target as blocked. Same carve that
+    build_sdf_robot_frame already does for the guidance SDF, so train and guidance agree
+
+    args:
+        - occ: (H, W) binary occupancy, 1 = obstacle
+        - goal_world: (2,) goal xy in WORLD frame
+        - robot_xy / robot_angle: obs-step robot pose anchoring the crop
+        - radius_m: disk radius in meters. 0 or None -> no-op
+    returns: (H, W) copy with the disk cleared
+    """
+    if not radius_m or radius_m <= 0 or np.any(np.isnan(goal_world)):
+        return occ
+
+    (col, row), = _world_polygon_to_robot_pixels(
+        [goal_world], robot_xy, robot_angle, occ_size, occ_ppm)
+    rad_px = max(1, int(round(radius_m * occ_ppm)))
+
+    H, W = occ.shape
+    yy, xx = np.ogrid[:H, :W]
+    out = occ.copy()
+    out[(xx - col) ** 2 + (yy - row) ** 2 <= rad_px ** 2] = 0
+    return out
+
+
 def _body_to_world_polygon(body_vertices, body_xy, body_theta):
     """
     Body-frame vertices (N_v, 2) -> world-frame via translation + rotation
@@ -133,7 +162,8 @@ class Dataset(torch.utils.data.Dataset):
                  morph_aug_prob=0.4,
                  morph_aug_kernel=3,
                  pose_jitter_xy_std=0.0,
-                 pose_jitter_angle_std=0.0):
+                 pose_jitter_angle_std=0.0,
+                 goal_exclusion_radius=0.0):
         """
         These are needed for the new segmented map since built during dataset sampled:
             - robot_body_polys: list of (N_v, 2) body-frame vertex arrays
@@ -182,6 +212,7 @@ class Dataset(torch.utils.data.Dataset):
             if occ_size is not None and local_map_width is not None else None
         )
         self.robot_radius_px = robot_radius_px
+        self.goal_exclusion_radius = float(goal_exclusion_radius)
         self._occ_surf = None  # pygame surface
         self.morph_aug_prob = float(morph_aug_prob)
         self.morph_aug_kernel = int(morph_aug_kernel)
@@ -380,7 +411,7 @@ class Dataset(torch.utils.data.Dataset):
 
         return np.stack([ch_robot, ch_target, ch_goal], axis=0)
 
-    def get_normalizer(self, mode='limits', **kwargs):
+    def get_normalizer(self, mode='gaussian', **kwargs):
         """
         Fit normalizers on conditioning inputs (that need a normalizer).
         Subsamples up to 10,000 windows only so its faster.
@@ -568,7 +599,14 @@ class Dataset(torch.utils.data.Dataset):
                 mov_xy[ki] = self._to_robot_frame_xy(all_poses[:obs_step + 1, col, :2], obs_robot_xy, obs_robot_theta)
 
         # Occupancy maps at obs_step
-        occp_stat_map = static_map_raw[obs_step][np.newaxis]
+        # ! carve before the EDT so both channels agree the goal slot is reachable
+        stat_occ = static_map_raw[obs_step]
+        if self.goal_exclusion_radius > 0 and self.occ_ppm is not None:
+            stat_occ = carve_goal_disk(
+                stat_occ, goal_xy, obs_robot_xy, obs_robot_theta,
+                self.occ_size, self.occ_ppm, self.goal_exclusion_radius,
+            )
+        occp_stat_map = stat_occ[np.newaxis]
         free = (occp_stat_map[0] == 0)
         edt = distance_transform_edt(free).astype(np.float32)  # (H, W) in pixel units
         clip_dist = 3.0 * self.robot_radius_px  # this is for saturation -> any opening greater than this doesn't affect planning 

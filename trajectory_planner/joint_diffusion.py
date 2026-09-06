@@ -114,12 +114,13 @@ class JointDiffusionPlanner(DiffusionPlannerBase):
                         joint=True,
                     )
 
-            robot_eps = robot_eps_full[:, To:]
-            obj_eps = obj_eps_full[:, To:]
+            robot_out = robot_eps_full[:, To:]
+            obj_out = obj_eps_full[:, To:]
 
             # DDIM step both at the same t -> shared schedule, paired updates
-            robot_future = scheduler.step(robot_eps, timestep, robot_future, eta=self.ddim_eta).prev_sample
-            obj_future = scheduler.step(obj_eps, timestep, obj_future, eta=self.ddim_eta).prev_sample
+            # scheduler was built with prediction_type, so eps vs v needs no branch here
+            robot_future = scheduler.step(robot_out, timestep, robot_future, eta=self.ddim_eta).prev_sample
+            obj_future = scheduler.step(obj_out, timestep, obj_future, eta=self.ddim_eta).prev_sample
 
         # ! NavigateTo: object is stationary so just clamp obj prediction to last observed pose
         nav_mask = (skill_token == 0)
@@ -208,11 +209,15 @@ class JointDiffusionPlanner(DiffusionPlannerBase):
             robot_pred_future = robot_pred[:, To:]
             obj_pred_future = obj_pred[:, To:]
 
+            # eps under epsilon, velocity under v_prediction
+            robot_target = self.model_target(robot_future_clean, robot_eps, timesteps)
+            obj_target = self.model_target(obj_future_clean, obj_eps, timesteps)
+
             # per-feature SE for robot (B, Ta, 4) -> kept un-reduced so can log per feature
-            robot_se_per_feat = (robot_pred_future - robot_eps) ** 2
+            robot_se_per_feat = (robot_pred_future - robot_target) ** 2
             robot_mse = robot_se_per_feat.mean(dim=-1)  # (B, Ta)
 
-            obj_mse = ((obj_pred_future - obj_eps) ** 2).mean(dim=-1)  # (B, Ta)
+            obj_mse = ((obj_pred_future - obj_target) ** 2).mean(dim=-1)  # (B, Ta)
 
             # zero out object loss for NavigateTo -> object is stationary so no obj signal to learn
             obj_skill_mask = (skill_token != 0).float()[:, None]  # (B, 1)
@@ -303,10 +308,14 @@ class JointDiffusionPlanner(DiffusionPlannerBase):
 
                 # one step x0 prediction (direct inversion) for both trajs
                 abar = self.noise_scheduler.alphas_cumprod[t_int].to(device)
-                r_eps_future = r_eps[:, To:]
-                o_eps_future = o_eps[:, To:]
-                r_x0 = (r_noised - (1 - abar).sqrt() * r_eps_future) / abar.sqrt()
-                o_x0 = (o_noised - (1 - abar).sqrt() * o_eps_future) / abar.sqrt()
+                r_out = r_eps[:, To:]
+                o_out = o_eps[:, To:]
+                if self.prediction_type == "v_prediction":
+                    r_x0 = self.tweedie_x0(r_noised, None, abar, v_pred=r_out)
+                    o_x0 = self.tweedie_x0(o_noised, None, abar, v_pred=o_out)
+                else:
+                    r_x0 = self.tweedie_x0(r_noised, r_out, abar)
+                    o_x0 = self.tweedie_x0(o_noised, o_out, abar)
                 robot_step_mse = ((r_x0 - robot_future_v) ** 2).mean(dim=-1)  # (B, Ta)
                 obj_step_mse = ((o_x0 - obj_future_v) ** 2).mean(dim=-1)  # (B, Ta)
 

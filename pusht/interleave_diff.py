@@ -109,6 +109,7 @@ class InterleaveDiffusionPlanner(PushTDiffusionBase):
                             block_kp_norm: torch.Tensor,
                             kp_disp_norm: torch.Tensor,
                             dist_norm: torch.Tensor,
+                            dist_rb_norm: torch.Tensor,
                             target_pose: torch.Tensor = None,
                             goal_pose: torch.Tensor = None,
                             robot_pose: torch.Tensor = None,
@@ -124,7 +125,8 @@ class InterleaveDiffusionPlanner(PushTDiffusionBase):
             target_history_norm: (B, To, t_pose_dim)
             block_kp_norm: (B, t_pose_dim) block keypoints at obs_step
             kp_disp_norm: (B, t_pose_dim) goal_kp - block_kp
-            dist_norm: (B, 1) centroid distance
+            dist_norm: (B, 1) block centroid -> goal distance
+            dist_rb_norm: (B, 1) agent -> block centroid distance
             target_pose: (B, Kp) WORLD T block keypoints at obs_step. guidance only
             goal_pose: (B, Kp) WORLD goal keypoints. guidance only
             robot_pose: (B, 2) WORLD agent xy at obs_step. guidance only
@@ -222,7 +224,8 @@ class InterleaveDiffusionPlanner(PushTDiffusionBase):
                 robot_window = torch.cat([robot_history_norm, robot_future], dim=1)
                 with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
                     robot_out_full = model.forward_phase(
-                        robot_window, t_batch, kp_disp_norm, block_kp_norm, dist_norm, phase="A",
+                        robot_window, t_batch, kp_disp_norm, block_kp_norm,
+                        dist_norm, dist_rb_norm, phase="A",
                     )
                 robot_out = robot_out_full[:, To:].float()
                 # clean estimate is what Phase B conditions on
@@ -252,7 +255,8 @@ class InterleaveDiffusionPlanner(PushTDiffusionBase):
                 block_window = torch.cat([target_history_norm, block_future], dim=1)
                 with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
                     block_out_full = model.forward_phase(
-                        block_window, t_batch, kp_disp_norm, block_kp_norm, dist_norm, phase="B",
+                        block_window, t_batch, kp_disp_norm, block_kp_norm,
+                        dist_norm, dist_rb_norm, phase="B",
                         robot_window=robot_cond_window,
                         robot_gate=self.robot_gate(t_batch),
                     )

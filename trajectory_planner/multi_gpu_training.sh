@@ -96,12 +96,15 @@ mkdir -p "$RUN_DIR" "$CKPT_DIR"
 export PYTHONPATH="$REPO_ROOT:$PYTHONPATH"
 
 # ! IMP: Use the train script of the correct policy to be trained
-TRAIN_SCRIPT="$PKG_DIR/trajectory_planner/training_two_phase_diffusion.py"
+# TRAIN_SCRIPT="$PKG_DIR/trajectory_planner/training_two_phase_diffusion.py"
+TRAIN_SCRIPT="$PKG_DIR/trajectory_planner/training_joint_diffusion.py"
+
 
 # checks
 ls -l "$TRAIN_SCRIPT" || { echo "Missing training.py"; exit 1; }
 ls -ld "$ZARR_PATH" || { echo "Missing Zarr at $ZARR_PATH"; exit 1; }
 
+# ! NOTE: need to include --interleaved \
 # launch training
 srun python3 -u "$TRAIN_SCRIPT" \
     --zarr_path "$ZARR_PATH" \

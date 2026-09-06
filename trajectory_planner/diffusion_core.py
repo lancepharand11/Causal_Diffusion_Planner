@@ -53,9 +53,13 @@ class ModelConfig:
     robot_pose_dim: int = 4
     box_pose_dim: int = 2
     goal_dim: int = 2
+    # interleave only: fade the phase B robot conditioning toward null_robot by alpha_bar(t)
+    gate_robot_cond: bool = True
     # noise scheduler (baked in at train time, must match at eval)
     num_train_timesteps: int = 1000
     beta_schedule: str = "squaredcos_cap_v2"
+    # 'epsilon' or 'v_prediction'. ! mpgd guidance is epsilon-only
+    prediction_type: str = "v_prediction"
 
 
 @dataclass
@@ -85,6 +89,9 @@ class TrainConfig:
     pose_jitter_angle_std: float = 0.05  # radians
     morph_aug_prob: float = 0.4  # collector default
     morph_aug_kernel: int = 3
+    # clears a free disk at the goal in the static map so placed-box c-space doesn't
+    # read the target slot as blocked. ! ObsBuilder must use the same value at eval
+    goal_exclusion_radius: float = 0.1
     # phase A isolation experiment: keep only NavigateTo (skill_token == 0) samples in the loss
     phase_a_only: bool = False
 
@@ -160,11 +167,12 @@ class DiffusionPlannerBase:
         self.phase_a_only = False
 
         # noise scheduler is derived from ModelConfig (was previously caller-supplied)
+        self.prediction_type = model_cfg.prediction_type
         self.noise_scheduler = DDIMScheduler(
             num_train_timesteps=model_cfg.num_train_timesteps,
             beta_schedule=model_cfg.beta_schedule,
             clip_sample=False,
-            prediction_type="epsilon",
+            prediction_type=self.prediction_type,
         )
 
         self.normalizer = LinearNormalizer()
@@ -190,6 +198,7 @@ class DiffusionPlannerBase:
             K=2,
             dropout=model_cfg.dropout,
             no_scene_encoder=model_cfg.no_scene_encoder,
+            gate_robot_cond=model_cfg.gate_robot_cond,
         )
 
         model = model.to(self.device)
@@ -281,6 +290,30 @@ class DiffusionPlannerBase:
         raise NotImplementedError
     
     # ********* shared methods *********
+    USES_ROBOT_GATE = False
+
+    def robot_gate(self, timesteps: torch.Tensor):
+        """alpha_bar(t) -> fraction of true signal the phase B robot proxy carries"""
+        if not (self.USES_ROBOT_GATE and self.model_cfg.gate_robot_cond):
+            return None
+        return self.noise_scheduler.alphas_cumprod.to(self.device)[timesteps]
+
+    def tweedie_x0(self, x_t, eps, alpha_bar, v_pred=None):
+        """
+        Clean estimate of x_0 from whatever the model predicts
+        """
+        if self.prediction_type == "epsilon":
+            return (x_t - (1.0 - alpha_bar).sqrt() * eps) / alpha_bar.sqrt()
+        elif self.prediction_type == "v_prediction" and v_pred is not None:
+            return alpha_bar.sqrt() * x_t - (1.0 - alpha_bar).sqrt() * v_pred
+        raise ValueError(f"invalid v_pred for prediction_type={self.prediction_type!r}")
+
+    def model_target(self, clean, eps, timesteps):
+        """Training target: eps itself, or the velocity under v_prediction"""
+        if self.prediction_type == "v_prediction":
+            return self.noise_scheduler.get_velocity(clean, eps, timesteps)
+        return eps
+
     def _phase_forward(self,
                        model,
                        phase: str,  # "A" or "B"
@@ -292,13 +325,14 @@ class DiffusionPlannerBase:
                        robot_pose: torch.Tensor,
                        scene_dict,
                        robot_window: torch.Tensor = None,  # required for phase "B"
+                       robot_gate: torch.Tensor = None,
                        ):
         """Single Phase A or Phase B noise prediction wrapped in autocast."""
         with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype):
             return model.forward_phase(
                 traj_window, t_batch, skill_token, goal_pose,
                 target_pose, robot_pose, scene_dict, phase=phase,
-                robot_window=robot_window,
+                robot_window=robot_window, robot_gate=robot_gate,
             )
 
     # def _clip_grad_per_sample(self, grad: torch.Tensor) -> torch.Tensor:
@@ -317,12 +351,14 @@ class DiffusionPlannerBase:
         """
         B = leaf.shape[0]
         for name, tc in term_costs.items():
+            # tc is (B,) under reduce=False, a scalar under reduce=True
+            cost_val = tc.mean()
             if not tc.requires_grad:
-                print(f"  [grad-diag]{tag} {name}: cost={tc.item():.5f} |grad|=n/a (no grad_fn)")
+                print(f"  [grad-diag]{tag} {name}: cost={cost_val.item():.5f} |grad|=n/a (no grad_fn)")
                 continue
-            tg = torch.autograd.grad(tc, leaf, retain_graph=True, allow_unused=True)[0]
+            tg = torch.autograd.grad(cost_val, leaf, retain_graph=True, allow_unused=True)[0]
             gn = 0.0 if tg is None else tg.reshape(B, -1).norm(dim=-1).mean().item()
-            print(f"  [grad-diag]{tag} {name}: cost={tc.item():.5f} |grad|={gn:.5f}")
+            print(f"  [grad-diag]{tag} {name}: cost={cost_val.item():.5f} |grad|={gn:.5f}")
 
     
     # def _anchor_first_waypoint(self,
@@ -494,16 +530,21 @@ class DiffusionPlannerBase:
                 movable_map=movable_map,
                 box_mask=box_mask,
                 robot_window_for_phase_b=robot_cond_window,
+                robot_gate=self.robot_gate(timesteps),
             )
 
             robot_pred_future = robot_pred[:, To:]
             obj_pred_future = obj_pred[:, To:]
 
+            # eps under epsilon, velocity under v_prediction
+            robot_target = self.model_target(robot_future_clean, robot_eps, timesteps)
+            obj_target = self.model_target(obj_future_clean, obj_eps, timesteps)
+
             # per-feature SE for robot (B, Ta, 4) -> kept un-reduced so can log per feature
-            robot_se_per_feat = (robot_pred_future - robot_eps) ** 2
+            robot_se_per_feat = (robot_pred_future - robot_target) ** 2
             robot_mse = robot_se_per_feat.mean(dim=-1)  # (B, Ta)
 
-            obj_mse = ((obj_pred_future - obj_eps) ** 2).mean(dim=-1)  # (B, Ta)
+            obj_mse = ((obj_pred_future - obj_target) ** 2).mean(dim=-1)  # (B, Ta)
 
             # zero out object loss for NavigateTo -> object is stationary so phase B not run in inference
             obj_skill_mask = (skill_token != 0).float()[:, None]  # (B, 1)
@@ -570,6 +611,7 @@ class DiffusionPlannerBase:
             morph_aug_kernel=cfg.morph_aug_kernel,
             pose_jitter_xy_std=cfg.pose_jitter_xy_std,
             pose_jitter_angle_std=cfg.pose_jitter_angle_std,
+            goal_exclusion_radius=cfg.goal_exclusion_radius,
         )
         val_ds = train_ds.get_validation_dataset()
 
@@ -914,14 +956,19 @@ class DiffusionPlannerBase:
                         other_box_poses=movable_v,
                         static_map=static_map_v, movable_map=movable_map_v,
                         box_mask=box_mask_v,
-                        robot_window_for_phase_b=robot_cond_v)
+                        robot_window_for_phase_b=robot_cond_v,
+                        robot_gate=self.robot_gate(t_bv))
 
                 # one-step x0 prediction (direct inversion)
                 abar = self.noise_scheduler.alphas_cumprod[t_int].to(device)
-                r_eps_future = r_eps[:, To:]
-                o_eps_future = o_eps[:, To:]
-                r_x0 = (r_noised - (1 - abar).sqrt() * r_eps_future) / abar.sqrt()
-                o_x0 = (o_noised - (1 - abar).sqrt() * o_eps_future) / abar.sqrt()
+                r_out = r_eps[:, To:]
+                o_out = o_eps[:, To:]
+                if self.prediction_type == "v_prediction":
+                    r_x0 = self.tweedie_x0(r_noised, None, abar, v_pred=r_out)
+                    o_x0 = self.tweedie_x0(o_noised, None, abar, v_pred=o_out)
+                else:
+                    r_x0 = self.tweedie_x0(r_noised, r_out, abar)
+                    o_x0 = self.tweedie_x0(o_noised, o_out, abar)
                 robot_step_mse = ((r_x0 - robot_future_v) ** 2).mean(dim=-1)  # (B, Ta)
                 obj_step_mse = ((o_x0 - obj_future_v) ** 2).mean(dim=-1)  # (B, Ta)
 

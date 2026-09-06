@@ -11,7 +11,9 @@ scipy
 matplotlib
 # lerobot
 # gym-pusht
-pymunk
+pymunk<7
 pygame
 gymnasium
 numba
+shapely
+scikit-image

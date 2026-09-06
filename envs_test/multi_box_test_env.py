@@ -1063,12 +1063,29 @@ class MultiBoxTestEnv(BaseEnv):
 
 
 
+def _n_wp_inside_crop(traj_rf_xy, local_map_width):
+    """
+    How many leading waypoints stay inside the obs-step local map crop.
+    Anything past the crop edge was predicted with no map evidence under it.
+
+    args:
+        - traj_rf_xy: (Tp, 2) planned xy in the obs-step robot frame
+        - local_map_width: meters covered by the occ map (crop is centered on the robot)
+    returns: int >= 1 -> always execute at least one waypoint so the robot can't stall
+    """
+    half = float(local_map_width) / 2.0
+    inside = (np.abs(traj_rf_xy) <= half).all(axis=-1)  # (Tp,)
+    first_out = int(np.argmax(~inside)) if (~inside).any() else len(inside)
+    return max(1, first_out)
+
+
 def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_on,
              goal_tolerance=None, trained_DDP=True, seed=42,
              assignment_strategy="greedy", debug_plot_no_guidance=False,
              n_comp=None, b_s=40, top_n=5, probe_b_s=4, cfg_scale=2.0,
              guidance_method=None, sam_cfg_path=None,
-             eval_out_dir=None,
+             eval_out_dir=None, plan_batch_size=1, deterministic=False,
+             truncate_to_crop=True,
              cem_n_samples=64, cem_n_iters=4, cem_n_elite=8, cem_nav_mode="guide"):
     """
     Run multi-box push evaluation w/ the given env class.
@@ -1093,6 +1110,12 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         - cfg_scale: CFG guidance weight (compdiffuser only)
         - sam_cfg_path: path to SAM env config yaml (obs / action geometry + controller params).
                         defaults to envs_training/training_SAM_policy/config.yaml.
+        - plan_batch_size: best-of-N. denoise this many candidate plans per replan and
+                        execute the lowest-cost one. needs apply_guidance. 1 = off
+        - deterministic: pin cuDNN's conv algo choice. combined with the per-plan
+                        generator this is what makes a seed reproduce
+        - truncate_to_crop: only execute the waypoints inside the obs-step local map crop,
+                        then replan. the tail beyond it had no map evidence under it
         - cem_n_samples / cem_n_iters / cem_n_elite: CEM population, iterations and
                         elite count (model_type='cem' only). Total rollouts per plan
                         = n_samples * n_iters -> sweep these and report the
@@ -1106,6 +1129,13 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     np.random.seed(seed)
     torch.manual_seed(seed)
     random.seed(seed)
+
+    if deterministic:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.backends.cuda.enable_math_sdp(True)
 
     cem_rng = np.random.default_rng(seed)
 
@@ -1184,12 +1214,24 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     else:
         policy.model.eval()
         policy.ema_model.eval()
+        # ! DP keeps obs_encoder OUTSIDE model/ema_model, so it stayed in train mode ->
+        # dropout active at eval. the 2-phase planners hold their scene encoder inside
+        # the model, so this is a no-op for them
+        if hasattr(policy, "obs_encoder"):
+            policy.obs_encoder.eval()
         device = policy.device
 
         n_params = sum(p.numel() for p in policy.ema_model.parameters())
         print(f"Model params: {n_params:,}")
 
     is_dp = (model_type == "Diffusion Policy")
+
+    # only the guided planners return a per-sample cost to rank on
+    supports_best_of_n = (model_type == "interleave") and plan_batch_size > 1
+    if plan_batch_size > 1 and not supports_best_of_n:
+        print(f"[warn] plan_batch_size={plan_batch_size} ignored for model_type={model_type}")
+    elif supports_best_of_n and not apply_guidance:
+        print(f"[warn] plan_batch_size={plan_batch_size} ignored -> needs --apply_guidance")
 
     env = env_cls(
         base_cfg_path=base_cfg_path,
@@ -1218,6 +1260,8 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         # Required for the 3-channel segmented movable map [robot, target_box, goal_slot]
         goal_half_extent=cfg["box"]["length"] / 2.0,
         to_robot_frame=needs_full_obs,
+        # ! must match TrainConfig.goal_exclusion_radius the checkpoint was trained with
+        goal_exclusion_radius=getattr(eval_cfg, "goal_exclusion_radius", 0.0),
     )
     k_nearest = obs_src.k_nearest if needs_full_obs else 0
 
@@ -1284,6 +1328,9 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
             n_episodes=n_episodes,
             meta={
                 "seed": seed,
+                "deterministic": deterministic,
+                "plan_batch_size": plan_batch_size,
+                "truncate_to_crop": truncate_to_crop,
                 "assignment_strategy": assignment_strategy,
                 "apply_guidance": apply_guidance,
                 "guidance_method": guidance_method,
@@ -1571,27 +1618,44 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                 # the only difference between the two paths is guidance itself.
                 # DP has no guidance, so the compare sample is disabled for it.
                 do_compare_sample = bool(debug_plot_no_guidance and apply_guidance) and not is_dp
-                cmp_seed = ep * 100000 + plan_step
-                gen_main = (torch.Generator(device=device).manual_seed(cmp_seed)
-                            if do_compare_sample else None)
+                # OLD: generator=None unless comparing -> noise came from the global RNG, so it
+                # depended on every draw before it. now a pure fn of (seed, ep, plan_step)
+                cmp_seed = seed + ep * 100000 + plan_step
+                gen_main = torch.Generator(device=device).manual_seed(cmp_seed)
+
+                # best-of-N needs a cost to rank on -> guidance only
+                n_plan = plan_batch_size if (supports_best_of_n and apply_guidance) else 1
+                plan_cost_std = plan_cost_best = None
 
                 _t0_inf = time.perf_counter()
                 if model_type == "interleave":
-                    robot_future, _ = policy.sample_future_poses(
-                        robot_history_norm=norm['robot_traj'],
-                        target_history_norm=norm['target_traj'],
-                        target_pose=obs['target_pose'],
-                        goal_pose=obs['goal_pose'],
-                        robot_pose=obs['robot_pose'],
-                        movable_positions=norm['movable_positions'],
-                        static_map=obs['static_map'],
-                        movable_map=obs['movable_map'],
-                        box_mask=obs['box_mask'],
-                        skill_token=obs['skill_token'],
+                    # replicate the obs, denoise n_plan candidates, execute the cheapest.
+                    # each candidate gets its own init noise from randn((n_plan, Tp, D))
+                    tile = lambda x: x.expand(n_plan, *x.shape[1:])
+                    sfp_kwargs = dict(
+                        robot_history_norm=tile(norm['robot_traj']),
+                        target_history_norm=tile(norm['target_traj']),
+                        target_pose=tile(obs['target_pose']),
+                        goal_pose=tile(obs['goal_pose']),
+                        robot_pose=tile(obs['robot_pose']),
+                        movable_positions=tile(norm['movable_positions']),
+                        static_map=tile(obs['static_map']),
+                        movable_map=tile(obs['movable_map']),
+                        box_mask=tile(obs['box_mask']),
+                        skill_token=tile(obs['skill_token']),
                         apply_guidance=apply_guidance,
                         guidance_method=guidance_method,
                         generator=gen_main,
                     )
+                    if n_plan > 1:
+                        robot_future, _, plan_cost = policy.sample_future_poses(
+                            **sfp_kwargs, return_cost=True)
+                        best = int(torch.argmin(plan_cost).item())
+                        plan_cost_std = float(plan_cost.std().item())
+                        plan_cost_best = float(plan_cost[best].item())
+                        robot_future = robot_future[best:best + 1]
+                    else:
+                        robot_future, _ = policy.sample_future_poses(**sfp_kwargs)
                 elif is_dp:
                     robot_future, _ = policy.sample_future_poses(
                         robot_history_norm=norm['robot_traj'],
@@ -1625,6 +1689,8 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                     )
                 if recorder is not None:
                     recorder.log_inference_ms((time.perf_counter() - _t0_inf) * 1000.0)
+                    if plan_cost_std is not None:
+                        recorder.log_plan_cost(plan_cost_std, plan_cost_best)
 
                 # unnormalize traj -> all full-obs planners (DP, interleave, sequential)
                 # now output robot-frame trajectories; rotate back to world
@@ -1639,8 +1705,15 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                     start = policy.n_obs_steps - 1
                     end = start + policy.n_action_steps
                     future_np = robot_future_world[0, start:end].detach().cpu().numpy()
+                    rf_xy = robot_future_unnorm[0, start:end, :2].detach().cpu().numpy()
                 else:
                     future_np = robot_future_world[0].detach().cpu().numpy()
+                    rf_xy = robot_future_unnorm[0, :, :2].detach().cpu().numpy()
+
+                # drop the tail that leaves the local map crop -> replan from there instead
+                if truncate_to_crop:
+                    n_keep = _n_wp_inside_crop(rf_xy, obs_builder.local_map_width)
+                    future_np = future_np[:n_keep]
 
                 # debug-only no-guidance reference (not executed)
                 if do_compare_sample:
@@ -2276,6 +2349,14 @@ def make_eval_parser(description="Multi-box push test"):
                              "only the push and nav is privileged. 'cem' = CEM drives "
                              "nav too via reach_cost, no hand-designed navigator at "
                              "all. Report both.")
+    parser.add_argument("--plan_batch_size", type=int, default=1,
+                        help="best-of-N: denoise N candidate plans per replan and execute "
+                             "the lowest-cost one. interleave + --apply_guidance only")
+    parser.add_argument("--no_truncate_to_crop", action="store_true", default=False,
+                        help="execute the full predicted horizon instead of stopping at the "
+                             "edge of the local map crop")
+    parser.add_argument("--deterministic", action="store_true", default=False,
+                        help="pin cuDNN conv algos so a seed reproduces. use for reported results")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--eval_out_dir", type=str, default=None,
                         help="If set, record per-episode metrics to this dir")
@@ -2315,6 +2396,9 @@ def run_from_args(env_cls):
         guidance_method=args.guidance_method,
         sam_cfg_path=args.sam_cfg_path,
         eval_out_dir=args.eval_out_dir,
+        plan_batch_size=args.plan_batch_size,
+        deterministic=args.deterministic,
+        truncate_to_crop=not args.no_truncate_to_crop,
         cem_n_samples=args.cem_n_samples,
         cem_n_iters=args.cem_n_iters,
         cem_n_elite=args.cem_n_elite,

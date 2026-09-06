@@ -10,7 +10,7 @@ from trajectory_planner.diffusion_core import (
 from trajectory_planner.joint_diffusion import JointDiffusionPlanner
 from trajectory_planner.eval_config import EvalConfig
 from trajectory_planner.energy_functions import (
-    tweedie_x0, guidance_cost,
+    guidance_cost,
     bad_approach_indicator, already_placed_indicator, retreat_gate,
     build_sdf_robot_frame,
 )
@@ -203,12 +203,16 @@ class JointGuidedDiffusionPlanner(JointDiffusionPlanner):
                     goal_pose, target_pose, robot_pose, movable_positions,
                     static_map, movable_map, box_mask,
                 )
-                robot_eps = robot_eps_full[:, To:].float()
-                obj_eps = obj_eps_full[:, To:].float()
+                robot_out = robot_eps_full[:, To:].float()
+                obj_out = obj_eps_full[:, To:].float()
 
                 # tweedie estimates for both
-                robot_x0_hat = tweedie_x0(robot_future, robot_eps, alpha_bar_t)
-                obj_x0_hat = tweedie_x0(obj_future_detached, obj_eps, alpha_bar_t)
+                if self.prediction_type == "epsilon":
+                    robot_x0_hat = self.tweedie_x0(robot_future, robot_out, alpha_bar_t)
+                    obj_x0_hat = self.tweedie_x0(obj_future_detached, obj_out, alpha_bar_t)
+                elif self.prediction_type == "v_prediction":
+                    robot_x0_hat = self.tweedie_x0(robot_future, None, alpha_bar_t, v_pred=robot_out)
+                    obj_x0_hat = self.tweedie_x0(obj_future_detached, None, alpha_bar_t, v_pred=obj_out)
             else:
                 with torch.no_grad():
                     robot_window = torch.cat([robot_history_norm, robot_future], dim=1)
@@ -219,8 +223,8 @@ class JointGuidedDiffusionPlanner(JointDiffusionPlanner):
                         goal_pose, target_pose, robot_pose, movable_positions,
                         static_map, movable_map, box_mask,
                     )
-                    robot_eps = robot_eps_full[:, To:]
-                    obj_eps = obj_eps_full[:, To:]
+                    robot_out = robot_eps_full[:, To:]
+                    obj_out = obj_eps_full[:, To:]
 
             apply_robot = False
             step = None
@@ -267,16 +271,18 @@ class JointGuidedDiffusionPlanner(JointDiffusionPlanner):
                     r_clear=ec.r_clear,
                     sdf_field=sdf_field,
                     d_hat_override=fixed_d_hat,
+                    reduce=False,  # (B,) per sample so the caller can rank plans
                     debug=self.debug,
                 )
 
+                # .mean() is B-invariant and matches .item() at B=1
                 active_terms = []
                 if is_push.any():
-                    if term_costs['place'].item() >= ec.cost_tol: active_terms.append(('place', term_costs['place'], c_place))
-                    if term_costs['pred'].item() >= ec.cost_tol: active_terms.append(('pred', term_costs['pred'], c_pred))
-                    if term_costs['coll_b'].item() >= ec.cost_tol: active_terms.append(('coll_b', term_costs['coll_b'], c_coll_b))
-                if term_costs['coll_r'].item() >= ec.cost_tol: active_terms.append(('coll_r', term_costs['coll_r'], c_coll_r))
-                if term_costs['retreat'].item() >= ec.cost_tol: active_terms.append(('retreat', term_costs['retreat'], c_retreat))
+                    if term_costs['place'].mean().item() >= ec.cost_tol: active_terms.append(('place', term_costs['place'].mean(), c_place))
+                    if term_costs['pred'].mean().item() >= ec.cost_tol: active_terms.append(('pred', term_costs['pred'].mean(), c_pred))
+                    if term_costs['coll_b'].mean().item() >= ec.cost_tol: active_terms.append(('coll_b', term_costs['coll_b'].mean(), c_coll_b))
+                if term_costs['coll_r'].mean().item() >= ec.cost_tol: active_terms.append(('coll_r', term_costs['coll_r'].mean(), c_coll_r))
+                if term_costs['retreat'].mean().item() >= ec.cost_tol: active_terms.append(('retreat', term_costs['retreat'].mean(), c_retreat))
 
                 step = torch.zeros_like(robot_future)
                 gn_pre = {n: 0.0 for n in ('place', 'pred', 'coll_b', 'coll_r', 'retreat')}
@@ -321,21 +327,21 @@ class JointGuidedDiffusionPlanner(JointDiffusionPlanner):
             # DPS branch: standard DDIM on x_t then subtract per-term grad sum from x_{t-1}
             if apply_robot:
                 robot_future_uncond = scheduler.step(
-                    robot_eps.detach(), timestep, robot_future.detach(), eta=self.ddim_eta,
+                    robot_out.detach(), timestep, robot_future.detach(), eta=self.ddim_eta,
                 ).prev_sample
                 robot_future = robot_future_uncond - step
             else:
-                eps_for_step = robot_eps.detach() if guide_now else robot_eps
+                out_for_step = robot_out.detach() if guide_now else robot_out
                 sample_for_step = robot_future.detach() if guide_now else robot_future
                 robot_future = scheduler.step(
-                    eps_for_step, timestep, sample_for_step, eta=self.ddim_eta,
+                    out_for_step, timestep, sample_for_step, eta=self.ddim_eta,
                 ).prev_sample
 
             # object DDIM step
-            obj_eps_for_step = obj_eps.detach() if guide_now else obj_eps
+            obj_out_for_step = obj_out.detach() if guide_now else obj_out
             obj_sample_for_step = obj_future.detach() if guide_now else obj_future
             obj_future = scheduler.step(
-                obj_eps_for_step, timestep, obj_sample_for_step, eta=self.ddim_eta,
+                obj_out_for_step, timestep, obj_sample_for_step, eta=self.ddim_eta,
             ).prev_sample
 
         # ! NavigateTo: object is stationary so just clamp obj prediction to last observed pose

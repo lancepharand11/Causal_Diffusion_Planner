@@ -14,7 +14,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 from dataclasses import dataclass
-from diffusers.schedulers.scheduling_ddpm import DDPMScheduler
+from diffusers.schedulers.scheduling_ddim import DDIMScheduler
 from baselines.DiffusionPolicy.diffusion_policy.policy_components.obs_encoder import ResNet18_mod
 from baselines.DiffusionPolicy.diffusion_policy.model.vision.workspace_obs_encoder import WorkspaceObsEncoder
 from baselines.DiffusionPolicy.dataset import Dataset
@@ -41,16 +41,23 @@ class EvalConfig:
     # scheduler_steps: int = 1000  # ! not used
     scheduler_beta_schedule: str = "squaredcos_cap_v2"
     num_train_timesteps:  int = 1000
-    num_inference_steps: int = 200
+
+    # DDIM now
+    num_inference_steps: int = 100
+    prediction_type: str = "v_prediction"
+    ddim_eta: float = 0.0
     seed: int = 42
     action_dim: int = 4
     k_nearest: int = 3
+    # ! must match the Dataset value the checkpoint was trained with, or the static
+    # map differs between train and eval
+    goal_exclusion_radius: float = 0.1
 
 class DiffusionUnetImagePolicy:
     # from https://github.com/real-stanford/diffusion_policy/blob/main/diffusion_policy/policy/diffusion_unet_image_policy.py
     def __init__(self,
             shape_meta: dict,
-            noise_scheduler: DDPMScheduler,
+            noise_scheduler: DDIMScheduler,
             obs_encoder: MultiImageObsEncoder,
             horizon,
             n_action_steps,
@@ -160,6 +167,8 @@ class DiffusionUnetImagePolicy:
                              'refine_t_frac', 'n_future_steps'}
         self.kwargs = {k: v for k, v in kwargs.items() if k not in _policy_only_keys}
 
+        self.ddim_eta = float(kwargs.get('ddim_eta', 0.0))
+
         if num_inference_steps is None:
             num_inference_steps = noise_scheduler.config.num_train_timesteps
         self.num_inference_steps = num_inference_steps
@@ -194,17 +203,43 @@ class DiffusionUnetImagePolicy:
         # peek at checkpoint to recover architecture hyperparams (if saved)
         diff_ckpt = torch.load(os.path.expanduser(diff_model_path), map_location="cpu")
         arch_hp = dict(diff_ckpt.get("arch_hparams", {}))
+
+        # ! architecture is baked into the weights -> take it from the checkpoint.
+        # eval_cfg is only the fallback for legacy ckpts with no arch_hparams. taking
+        # eval_cfg first meant a ckpt trained with k_nearest=5 failed to load against
+        # the k_nearest=3 default. num_inference_steps stays on eval_cfg -> sampling knob
+        ck = {}
+        for k in ('horizon', 'n_action_steps', 'n_obs_steps', 'k_nearest'):
+            ck[k] = arch_hp.get(k, getattr(eval_cfg, k))
+            if k in arch_hp and arch_hp[k] != getattr(eval_cfg, k):
+                print(f"[from_checkpoint] {k}: using ckpt value {arch_hp[k]} "
+                      f"(eval_cfg says {getattr(eval_cfg, k)})")
+
+        # ! arch_hparams can still be wrong: training.py used to build obs_encoder with
+        # args.k_nearest but not pass it to the policy, so the saved value was the
+        # default 3 while the weights were K. the mixer weight is (K, K) -> read the
+        # truth off the tensor and let it win
+        _enc_sd = diff_ckpt.get("obs_encoder", {})
+        for _k, _v in _enc_sd.items():
+            if _k.endswith("box_mixer.mixer_blocks.0.tokens_mlp.0.weight"):
+                k_w = int(_v.shape[0])
+                if k_w != ck['k_nearest']:
+                    print(f"[from_checkpoint] k_nearest: weights say {k_w}, "
+                          f"arch_hparams says {ck['k_nearest']} -> using {k_w}")
+                    ck['k_nearest'] = k_w
+                break
+
         # keys already supplied explicitly below are dropped to avoid duplicate kwargs
         for k in ('horizon', 'n_action_steps', 'n_obs_steps',
                   'num_inference_steps', 'k_nearest'):
             arch_hp.pop(k, None)
         no_image_obs = bool(arch_hp.get('no_image_obs', False))
 
-        noise_scheduler = DDPMScheduler(
+        noise_scheduler = DDIMScheduler(
             num_train_timesteps=eval_cfg.num_train_timesteps,
             beta_schedule=eval_cfg.scheduler_beta_schedule,
             clip_sample=False,
-            prediction_type="epsilon",
+            prediction_type=eval_cfg.prediction_type,
         )
 
         act_shape = {"action": {"shape": (eval_cfg.action_dim,)}}
@@ -231,8 +266,8 @@ class DiffusionUnetImagePolicy:
             rgb_feat_dim=64,
             map_h=H_m,
             map_w=W_m,
-            n_obs_steps=eval_cfg.n_obs_steps,
-            k_nearest=eval_cfg.k_nearest,
+            n_obs_steps=ck['n_obs_steps'],
+            k_nearest=ck['k_nearest'],
             n_skills=2,
             map_feat_dim=64,
             skill_embed_dim=16,
@@ -244,14 +279,14 @@ class DiffusionUnetImagePolicy:
 
         policy = cls(
             noise_scheduler=noise_scheduler,
-            n_obs_steps=eval_cfg.n_obs_steps,
+            n_obs_steps=ck['n_obs_steps'],
             num_inference_steps=eval_cfg.num_inference_steps,
             seed=eval_cfg.seed,
             shape_meta=act_shape,
             obs_encoder=obs_encoder,
-            horizon=eval_cfg.horizon,
-            n_action_steps=eval_cfg.n_action_steps,
-            k_nearest=eval_cfg.k_nearest,
+            horizon=ck['horizon'],
+            n_action_steps=ck['n_action_steps'],
+            k_nearest=ck['k_nearest'],
             **arch_hp,
         )
 
@@ -340,6 +375,7 @@ class DiffusionUnetImagePolicy:
 
             trajectory = scheduler.step(
                 model_output, t, trajectory,
+                eta=self.ddim_eta,
                 generator=generator,
                 **kwargs
                 ).prev_sample
@@ -536,6 +572,8 @@ class DiffusionUnetImagePolicy:
             target = noise
         elif pred_type == 'sample':
             target = trajectory
+        elif pred_type == 'v_prediction':
+            target = self.noise_scheduler.get_velocity(trajectory, noise, timesteps)
         else:
             raise ValueError(f"Unsupported prediction type {pred_type}")
 

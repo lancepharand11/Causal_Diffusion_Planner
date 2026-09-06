@@ -7,7 +7,7 @@ from trajectory_planner.diffusion_core import (
     DiffusionTrainConfig,  # back-compat alias
 )
 from trajectory_planner.energy_functions import (
-    tweedie_x0, guidance_cost, push_direction,
+    guidance_cost, push_direction,
     bad_approach_indicator, already_placed_indicator, retreat_gate,
     build_sdf_robot_frame, dps_normalize_grad,
 )
@@ -30,6 +30,7 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
     trajectory (Phase B) conditioned on the robot's already-denoised state at this step.
     """
     EVAL_CONFIG_CLS = InterleaveEvalConfig
+    USES_ROBOT_GATE = True
 
     def __init__(self,
                  model_cfg: ModelConfig,
@@ -106,6 +107,7 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
                             generator=None,
                             apply_guidance: bool = True,
                             guidance_method: str = None,
+                            return_cost: bool = False,
                             ):
         """
         args:
@@ -122,11 +124,17 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
             movable_map: (B, 1, H, W)
             box_mask: (B, N_boxes) bool
             skill_token: (B,)
-            apply_guidance: if True, run goal-conditioned guidance through Phase B
-                            (per-sample masked by skill_token != 0).
+            apply_guidance: if True, run goal-conditioned guidance through Phase B.
+                            ! runs for every skill -> only the push terms are masked by
+                            skill_token != 0, per-sample inside guidance_cost
+            return_cost: also return the per-sample (B,) cost, for ranking a best-of-N batch
 
         Returns: normalized -> robot_future (B, Tp, robot_pose_dim), object_future (B, Tp, box_pose_dim)
+                 plus cost (B,) when return_cost
         """
+        if return_cost and not apply_guidance:
+            raise ValueError("return_cost needs apply_guidance -> no cost to rank on otherwise")
+
         device = self.device
         model = self.ema_model if use_ema else self.model
         B = robot_history_norm.shape[0]
@@ -198,6 +206,8 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
 
         step_size = scheduler.config.num_train_timesteps // self.num_inference_steps
 
+        cost = None  # (B,) from the last guided step -> ranks a best-of-N batch
+
         for t in scheduler.timesteps:
             timestep = int(t.item())
             t_batch = torch.full((B,), timestep, device=device, dtype=torch.long)
@@ -217,21 +227,27 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
             if phase_a_with_grad:
                 robot_future = robot_future.detach().requires_grad_(True)
                 robot_window = torch.cat([robot_history_norm, robot_future], dim=1)
-                robot_eps_full = self._phase_forward(
+                robot_out_full = self._phase_forward(
                     model, "A", robot_window, t_batch, skill_token, goal_pose,
                     target_pose, robot_pose, scene_dict,
                 )
-                robot_eps = robot_eps_full[:, To:].float()
-                robot_x0_hat = tweedie_x0(robot_future, robot_eps, alpha_bar_t)
+                robot_out = robot_out_full[:, To:].float()
+                if self.prediction_type == "epsilon":
+                    robot_x0_hat = self.tweedie_x0(robot_future, robot_out, alpha_bar_t)
+                elif self.prediction_type == "v_prediction":
+                    robot_x0_hat = self.tweedie_x0(robot_future, None, alpha_bar_t, v_pred=robot_out)
             else:
                 with torch.no_grad():
                     robot_window = torch.cat([robot_history_norm, robot_future], dim=1)
-                    robot_eps_full = self._phase_forward(
+                    robot_out_full = self._phase_forward(
                         model, "A", robot_window, t_batch, skill_token, goal_pose,
                         target_pose, robot_pose, scene_dict,
                     )
-                    robot_eps = robot_eps_full[:, To:].float()
-                    robot_x0_hat = tweedie_x0(robot_future, robot_eps, alpha_bar_t)
+                    robot_out = robot_out_full[:, To:].float()
+                    if self.prediction_type == "epsilon":
+                        robot_x0_hat = self.tweedie_x0(robot_future, robot_out, alpha_bar_t)
+                    elif self.prediction_type == "v_prediction":
+                        robot_x0_hat = self.tweedie_x0(robot_future, None, alpha_bar_t, v_pred=robot_out)
 
             if guide_now:
                 if guidance_method == 'mpgd':
@@ -249,29 +265,37 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
                 phase_b_robot_cond = robot_x0_hat
 
             # Phase B: with grad when guiding (both methods need it for obj -> robot backprop)
-            # ! skip entirely for NavigateTo -> box is stationary so obj_eps is unused
-            obj_eps = None
+            # ! skip entirely for NavigateTo -> box is stationary so obj_eps is unused.
+            # guidance still runs there, just with coll_r as the only live term
+            obj_out = None
             obj_x0_hat = None
             if guide_now and is_push.any():
                 robot_cond_window = torch.cat([robot_history_norm, phase_b_robot_cond], dim=1)
                 obj_window = torch.cat([target_history_norm, object_future], dim=1)
-                obj_eps_full = self._phase_forward(
+                obj_out_full = self._phase_forward(
                     model, "B", obj_window, t_batch, skill_token, goal_pose,
                     target_pose, robot_pose, scene_dict,
                     robot_window=robot_cond_window,
+                    robot_gate=self.robot_gate(t_batch),
                 )
-                obj_eps = obj_eps_full[:, To:].float()
-                obj_x0_hat = tweedie_x0(object_future, obj_eps, alpha_bar_t)
+                obj_out = obj_out_full[:, To:].float()
+                if self.prediction_type == "epsilon":
+                    obj_x0_hat = self.tweedie_x0(object_future, obj_out, alpha_bar_t)
+                elif self.prediction_type == "v_prediction":
+                    obj_x0_hat = self.tweedie_x0(object_future, None, alpha_bar_t, v_pred=obj_out)
             elif apply_guidance and is_push.any():
+                # outside the guidance window -> keep denoising the object so the first
+                # guided step sees a formed obj_x0_hat instead of noise
                 with torch.no_grad():
                     robot_cond_window = torch.cat([robot_history_norm, robot_x0_hat], dim=1)
                     obj_window = torch.cat([target_history_norm, object_future], dim=1)
-                    obj_eps_full = self._phase_forward(
+                    obj_out_full = self._phase_forward(
                         model, "B", obj_window, t_batch, skill_token, goal_pose,
                         target_pose, robot_pose, scene_dict,
                         robot_window=robot_cond_window,
+                        robot_gate=self.robot_gate(t_batch),
                     )
-                    obj_eps = obj_eps_full[:, To:].float()
+                    obj_out = obj_out_full[:, To:].float()
 
             apply_robot = False
             step = None  # correction tensor, populated when guide_now fires
@@ -319,18 +343,21 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
                     r_clear=ec.r_clear,
                     sdf_field=sdf_field,
                     d_hat_override=fixed_d_hat,
+                    reduce=False,  # (B,) per sample so the caller can rank plans
                     debug=self.debug,
                 )
 
-                # filter any terms below a tol and assume its noise 
-                # -> seems to improve traj smoothness 
+                # filter any terms below a tol and assume its noise
+                # -> seems to improve traj smoothness
+                # terms are (B,) now -> .mean() is B-invariant and matches .item() at B=1.
+                # the constant cancels in the per-sample unit-norm below, so step is unchanged
                 active_terms = []
                 if is_push.any():
-                    if term_costs['place'].item() >= ec.cost_tol: active_terms.append(('place', term_costs['place'], c_place))
-                    if term_costs['pred'].item() >= ec.cost_tol: active_terms.append(('pred', term_costs['pred'], c_pred))
-                    if term_costs['coll_b'].item() >= ec.cost_tol: active_terms.append(('coll_b', term_costs['coll_b'], c_coll_b))
-                if term_costs['coll_r'].item() >= ec.cost_tol: active_terms.append(('coll_r', term_costs['coll_r'], c_coll_r))
-                if term_costs['retreat'].item() >= ec.cost_tol: active_terms.append(('retreat', term_costs['retreat'], c_retreat))
+                    if term_costs['place'].mean().item() >= ec.cost_tol: active_terms.append(('place', term_costs['place'].mean(), c_place))
+                    if term_costs['pred'].mean().item() >= ec.cost_tol: active_terms.append(('pred', term_costs['pred'].mean(), c_pred))
+                    if term_costs['coll_b'].mean().item() >= ec.cost_tol: active_terms.append(('coll_b', term_costs['coll_b'].mean(), c_coll_b))
+                if term_costs['coll_r'].mean().item() >= ec.cost_tol: active_terms.append(('coll_r', term_costs['coll_r'].mean(), c_coll_r))
+                if term_costs['retreat'].mean().item() >= ec.cost_tol: active_terms.append(('retreat', term_costs['retreat'].mean(), c_retreat))
 
                 step = torch.zeros_like(grad_wrt)
                 gn_pre = {n: 0.0 for n in ('place', 'pred', 'coll_b', 'coll_r', 'retreat')}
@@ -375,29 +402,34 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
             # robot DDIM step
             #   mpgd + correction: MPGD Eq.8 rescale of corrected x_0
             #   dps + correction: standard scheduler.step on x_t, then subtract the per-term grad sum from x_{t-1}
+            # ! mpgd is unavailable under v_prediction -> _mpgd_rescale assumes an eps model
             if apply_robot and guidance_method == 'mpgd':
+                if self.prediction_type != "epsilon":
+                    raise NotImplementedError(
+                        "mpgd needs _mpgd_rescale, which assumes prediction_type='epsilon'. "
+                        "Use guidance_method='dps'.")
                 alpha_bar_prev = self._alpha_bar_prev(scheduler, timestep, step_size, device)
                 robot_x0_corr = grad_wrt.detach() - step
                 robot_future = self._mpgd_rescale(
-                    robot_x0_corr, robot_eps, alpha_bar_t, alpha_bar_prev,
+                    robot_x0_corr, robot_out, alpha_bar_t, alpha_bar_prev,
                     eta=self.ddim_eta, generator=generator,
                 )
             elif apply_robot and guidance_method == 'dps':
                 robot_future_uncond = scheduler.step(
-                    robot_eps.detach(), timestep, robot_future.detach(), eta=self.ddim_eta,
+                    robot_out.detach(), timestep, robot_future.detach(), eta=self.ddim_eta,
                 ).prev_sample
                 robot_future = robot_future_uncond - step
             else:
                 robot_future = scheduler.step(
-                    robot_eps, timestep, robot_future, eta=self.ddim_eta,
+                    robot_out, timestep, robot_future, eta=self.ddim_eta,
                 ).prev_sample
 
             # object DDIM step
-            # detach in case obj_eps came from the grad-enabled Phase B
-            # obj_eps is None when Phase B was skipped (NavigateTo) -> no DDIM step
-            if apply_guidance and obj_eps is not None:
+            # detach in case obj_out came from the grad-enabled Phase B
+            # obj_out is None when Phase B was skipped (NavigateTo) -> no DDIM step
+            if apply_guidance and obj_out is not None:
                 object_future = scheduler.step(
-                    obj_eps.detach(), timestep, object_future, eta=self.ddim_eta,
+                    obj_out.detach(), timestep, object_future, eta=self.ddim_eta,
                 ).prev_sample
 
         if apply_guidance:
@@ -406,6 +438,8 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
             if nav_mask.any():
                 last_obj = target_history_norm[:, -1:].expand(B, Tp, self.box_pose_dim).contiguous()
                 object_future = torch.where(nav_mask[:, None, None], last_obj, object_future)
+            if return_cost:
+                return robot_future, object_future, None if cost is None else cost.detach()
             return robot_future, object_future
 
         return robot_future, None

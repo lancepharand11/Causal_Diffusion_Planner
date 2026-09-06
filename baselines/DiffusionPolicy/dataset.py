@@ -12,6 +12,7 @@ from baselines.DiffusionPolicy.diffusion_policy.common.pytorch_util import dict_
 # from diffusion_policy.common.sampler import (
 #     SequenceSampler, get_val_mask, downsample_mask
 # )
+from trajectory_planner.dataset import carve_goal_disk
 from envs_training.training_offline_methods.utils.replay_buffer import ReplayBuffer
 from envs_training.training_offline_methods.utils.sampler import (
     SequenceSampler, get_val_mask, downsample_mask
@@ -70,6 +71,7 @@ class Dataset(torch.utils.data.Dataset):
                  morph_aug_kernel=3,
                  pose_jitter_xy_std=0.0,
                  pose_jitter_angle_std=0.0,
+                 goal_exclusion_radius=0.1,
                  no_image_obs=False):
 
         super().__init__()
@@ -109,6 +111,8 @@ class Dataset(torch.utils.data.Dataset):
         self.morph_aug_kernel = int(morph_aug_kernel)
         self.pose_jitter_xy_std = float(pose_jitter_xy_std)
         self.pose_jitter_angle_std = float(pose_jitter_angle_std)
+        # ! must match ObsBuilder.goal_exclusion_radius at eval
+        self.goal_exclusion_radius = float(goal_exclusion_radius)
 
         val_mask = get_val_mask(
             n_episodes=self.replay_buffer.n_episodes,
@@ -274,7 +278,7 @@ class Dataset(torch.utils.data.Dataset):
 
         return np.stack([ch_robot, ch_target, ch_goal], axis=0)
 
-    def get_normalizer(self, mode='limits', **kwargs):
+    def get_normalizer(self, mode='gaussian', **kwargs):
         """
         Subsamples up to 10,000 windows for fitting stats (avoids loading full replay buffer into mem)
         """
@@ -408,7 +412,13 @@ class Dataset(torch.utils.data.Dataset):
             )[0].astype(np.float32)
 
         # static_map: (2, H, W) = [occ, normalized EDT]
+        # ! carve before the EDT so both channels agree the goal slot is reachable
         occ = static_map_raw[obs_step].astype(np.float32)
+        if self.goal_exclusion_radius > 0 and self.occ_ppm is not None:
+            occ = carve_goal_disk(
+                occ, goal_xy_w, obs_robot_xy, obs_robot_theta,
+                self.occ_size, self.occ_ppm, self.goal_exclusion_radius,
+            )
         if self.robot_radius_px is not None:
             free = (occ == 0)
             edt = distance_transform_edt(free).astype(np.float32)

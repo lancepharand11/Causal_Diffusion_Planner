@@ -104,8 +104,14 @@ def main():
     # phase A isolation ablation: keep only NavigateTo (skill_token == 0) samples in the loss
     parser.add_argument("--phase_a_only", action="store_true", default=train_defaults.phase_a_only)
 
+    parser.add_argument("--goal_exclusion_radius", type=float,
+                        default=train_defaults.goal_exclusion_radius,
+                        help="clear a free disk of this radius (m) at the goal in the static map")
+
     # noise scheduler hyperparams (architectural — must match at eval time)
     parser.add_argument("--scheduler_steps", type=int, default=model_defaults.num_train_timesteps)
+    parser.add_argument("--prediction_type", type=str, default=model_defaults.prediction_type,
+                        choices=["epsilon", "v_prediction"])
     parser.add_argument(
         "--scheduler_beta_schedule",
         type=str,
@@ -143,6 +149,7 @@ def main():
         k_nearest=args.k_nearest,
         num_train_timesteps=args.scheduler_steps,
         beta_schedule=args.scheduler_beta_schedule,
+        prediction_type=args.prediction_type,
     )
 
     train_cfg = TrainConfig(
@@ -166,6 +173,7 @@ def main():
         pose_jitter_angle_std=args.pose_jitter_angle_std,
         morph_aug_prob=args.morph_aug_prob,
         morph_aug_kernel=args.morph_aug_kernel,
+        goal_exclusion_radius=args.goal_exclusion_radius,
         phase_a_only=args.phase_a_only,
     )
 

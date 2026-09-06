@@ -34,7 +34,7 @@ REPO_ROOT="$SLURM_SUBMIT_DIR"  # project root (submit from Causal_Diffusion_Plan
 PKG_DIR="$SLURM_SUBMIT_DIR"
 
 # ! which planner to train -> interleave, joint or adaptive
-PLANNER="adaptive"
+PLANNER="interleave"
 
 cd $SLURM_SUBMIT_DIR
 

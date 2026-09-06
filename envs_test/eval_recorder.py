@@ -39,6 +39,11 @@ class EpisodeRecord:
     wall_time_s: float = 0.0  # time to completion for success eps
     inference_latency_ms: list = field(default_factory=list)
 
+    # best-of-N: per-replan spread of the guidance cost across candidates, and the
+    # cost of the one actually executed. empty when plan_batch_size == 1
+    plan_cost_std: list = field(default_factory=list)
+    plan_cost_best: list = field(default_factory=list)
+
     # path / efficiency (online-computed)
     total_robot_dist: float = 0.0
     spl_per_box: list = field(default_factory=list)
@@ -145,6 +150,11 @@ class EvalRecorder:
 
     def log_inference_ms(self, dt_ms: float):
         self._cur.inference_latency_ms.append(float(dt_ms))
+
+    def log_plan_cost(self, cost_std: float, cost_best: float):
+        """Best-of-N only. Call once per replan that ranked > 1 candidate."""
+        self._cur.plan_cost_std.append(float(cost_std))
+        self._cur.plan_cost_best.append(float(cost_best))
 
     def log_step(self,
                  box_centroids: Sequence[Tuple[float, float]],

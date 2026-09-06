@@ -9,7 +9,7 @@ import torch.distributed as dist
 import gymnasium as gym
 from pathlib import Path
 
-from diffusers.schedulers.scheduling_ddpm import DDPMScheduler
+from diffusers.schedulers.scheduling_ddim import DDIMScheduler
 from baselines.DiffusionPolicy.diffusion_policy.policy_components.obs_encoder import ResNet18_mod
 from baselines.DiffusionPolicy.diffusion_policy.model.vision.workspace_obs_encoder import WorkspaceObsEncoder
 
@@ -102,7 +102,8 @@ def main():
                         help="Total prediction horizon (obs + action steps)")
     parser.add_argument("--n_obs_steps", type=int, default=4)
     parser.add_argument("--n_action_steps", type=int, default=8)
-    parser.add_argument("--num_inference_steps", type=int, default=200)
+    # DDIM -> far fewer steps than the 200 DDPM needed
+    parser.add_argument("--num_inference_steps", type=int, default=100)
 
     # model
     parser.add_argument("--obs_as_global_cond", action="store_true", default=True)
@@ -114,6 +115,8 @@ def main():
 
     # noise scheduler
     parser.add_argument("--scheduler_steps", type=int, default=1000)
+    parser.add_argument("--prediction_type", type=str, default="v_prediction",
+                        choices=["epsilon", "sample", "v_prediction"])
     parser.add_argument(
         "--scheduler_beta_schedule",
         type=str,
@@ -140,6 +143,8 @@ def main():
                         default="envs_training/training_offline_methods/config.yaml")
     parser.add_argument("--morph_aug_prob", type=float, default=0.4)
     parser.add_argument("--morph_aug_kernel", type=int, default=3)
+    parser.add_argument("--goal_exclusion_radius", type=float, default=0.1,
+                        help="clear a free disk of this radius (m) at the goal in the static map")
     parser.add_argument("--pose_jitter_xy_std", type=float, default=0.005)
     parser.add_argument("--pose_jitter_angle_std", type=float, default=0.05)
 
@@ -224,9 +229,12 @@ def main():
     )
 
     # ── noise scheduler ──
-    noise_scheduler = DDPMScheduler(
+    # ! prediction_type is baked into the checkpoint -> EvalConfig must match at eval
+    noise_scheduler = DDIMScheduler(
         num_train_timesteps=args.scheduler_steps,
         beta_schedule=args.scheduler_beta_schedule,
+        clip_sample=False,
+        prediction_type=args.prediction_type,
     )
 
     # ── policy (DDP wrap happens inside this ctor) ──
@@ -241,6 +249,7 @@ def main():
         num_inference_steps=args.num_inference_steps,
         obs_as_global_cond=args.obs_as_global_cond,
         diffusion_step_embed_dim=args.diffusion_step_embed_dim,
+        k_nearest=args.k_nearest,
         rank=rank,
         local_rank=local_rank,
         seed=args.seed,
@@ -276,6 +285,7 @@ def main():
         morph_aug_kernel=args.morph_aug_kernel,
         pose_jitter_xy_std=args.pose_jitter_xy_std,
         pose_jitter_angle_std=args.pose_jitter_angle_std,
+        goal_exclusion_radius=args.goal_exclusion_radius,
         no_image_obs=args.no_image_obs,
     )
     if rank in (0, None):

@@ -34,7 +34,7 @@ class ObsBuilder:
     """
     def __init__(self, occ_size, local_map_width, k_nearest, n_obs_steps,
                  dilate_static=False, robot_radius=None, goal_half_extent=None,
-                 to_robot_frame=True):
+                 to_robot_frame=True, goal_exclusion_radius=0.0):
         """
         args:
             - local_map_width: meters covered by the occ map
@@ -45,6 +45,9 @@ class ObsBuilder:
             - goal_half_extent: meters. half-side of the goal slot rendered into ch2
               of the segmented movable map. Required for the 3-channel map the new
               model expects
+            - goal_exclusion_radius: meters. clears a free disk at the goal in the static
+              map so placed-box c-space doesn't read the target slot as blocked.
+              ! must match the dataset's value or train/eval see different maps
         """
         self.occ_size = occ_size
         self.local_map_width = local_map_width
@@ -54,6 +57,7 @@ class ObsBuilder:
         self.dilate_static = dilate_static
         self.goal_half_extent = float(goal_half_extent) if goal_half_extent is not None else None
         self.to_robot_frame = to_robot_frame
+        self.goal_exclusion_radius = float(goal_exclusion_radius)
 
         # robot radius in pixels — needed for EDT normalization on the static map
         # (must match the dataset's clip_dist so train/test stats are aligned).
@@ -190,10 +194,14 @@ class ObsBuilder:
         arr = pygame.surfarray.array3d(surf)
         return (arr[:, :, 0].T > 0).astype(np.uint8)
     
-    def build_static_map(self, space, robot_body, placed_box_shapes, wall_collision_type):
+    def build_static_map(self, space, robot_body, placed_box_shapes, wall_collision_type,
+                         goal_pos=None):
         """
         Robot-centric binary occ: walls + static obstacles + placed boxes.
         Optionally dilated by robot radius for c-space.
+
+        goal_pos: (2,) world xy. clears goal_exclusion_radius around it AFTER dilation,
+                  matching Dataset._sample_to_data
         """
         rx, ry = robot_body.position
         ra = robot_body.angle
@@ -211,6 +219,12 @@ class ObsBuilder:
 
         if self.dilate_static:
             grid = self._binary_dilation(grid, structure=self._dilate_kernel).astype(np.uint8)
+
+        if goal_pos is not None and self.goal_exclusion_radius > 0:
+            from trajectory_planner.dataset import carve_goal_disk
+            grid = carve_goal_disk(grid, np.asarray(goal_pos, dtype=np.float32),
+                                   np.array([rx, ry], dtype=np.float32), ra,
+                                   self.occ_size, self.occ_ppm, self.goal_exclusion_radius)
 
         return grid
 
@@ -414,7 +428,8 @@ class ObsBuilder:
                 rearrange(img_stack.astype(np.float32) / 255.0, "t h w c -> t c h w")
             ).unsqueeze(0).to(dev)  # (1, To, C, H, W)
 
-        static_map = self.build_static_map(space, robot_body, placed_box_shapes, wall_collision_type)
+        static_map = self.build_static_map(space, robot_body, placed_box_shapes,
+                                           wall_collision_type, goal_pos=goal_pos)
 
         # 3-channel segmented map [robot, target_box, goal_slot] 
         if target_box_shape is not None and self.goal_half_extent is not None:

@@ -25,15 +25,45 @@ benchnpin/baselines/box_delivery/sac/vector_logs/
 
 /eval_results
 
+/plan_spread
+
 /plots
 
 /runs_*
 
+/pusht/pusht_diffusion
+/pusht/measurements
+
+/OLD_pusht_measurements
+
 /model_checkpoints
+
+/checkpoint
+
+baselines/SAMPolicy/checkpoint
+
+baselines/SAMPolicy/output_logs
+
+ros2_ws/build/
+
+ros2_ws/install/
+
+ros2_ws/log/
+
+install/
+
+log/
+
 
 single_box_test.py
 
 /data
+
+ablate_cost/
+
+fail_ablate/
+
+cem/
 
 __pycache__/
 

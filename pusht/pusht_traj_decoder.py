@@ -390,16 +390,22 @@ class CausalTrajDecoder(nn.Module):
             nn.Linear(D, D),
         )
         
-        # adaLn global cond: timestep + dist scalar
+        # adaLn global cond: timestep + both dist scalars
         self.t_embedder = TimestepEmbedder(D)
-        self.dist_mlp = nn.Sequential(
+        self.dist_bg_mlp = nn.Sequential(
             nn.Linear(1, D),
             nn.GELU(),
             nn.Linear(D, D),
         )
+        self.dist_rb_mlp = nn.Sequential(
+            nn.Linear(1, D),
+            nn.GELU(),
+            nn.Linear(D, D),
+        )
+
         self.cond_fusion = nn.Sequential(
-            nn.Linear(2*D, D), 
-            nn.GELU(), 
+            nn.Linear(3*D, D),
+            nn.GELU(),
             nn.Linear(D, D)
         )
 
@@ -521,7 +527,7 @@ class CausalTrajDecoder(nn.Module):
         return np.stack([xy_world[..., 0], xy_world[..., 1], sin_world, cos_world], axis=-1)
     
     def forward_phase(self, active_window, diffusion_t, kp_disp_vec,
-                      block_kp_rf, dist, phase : str, robot_window=None,
+                      block_kp_rf, dist_bg, dist_rb, phase : str, robot_window=None,
                       robot_gate=None):
         """
         this is a single phase of the diffusion process
@@ -534,7 +540,8 @@ class CausalTrajDecoder(nn.Module):
             - block_kp_rf: (B, 2N) -> robot frame block keypoints at obs_step
                           ! both are PER KEYPOINT (2N=16), NOT t_pose_dim -> the conditioning
                             stays keypoint-wise so rotation is visible to it
-            - dist: (B, 1) -> dist magnitude between centroid of t block and goal region
+            - dist_bg: (B, 1) -> dist magnitude between centroid of t block and goal region
+            - dist_rb: (B, 1) -> dist magnitude between agent and centroid of t block
             - phase: "A" for robot and "B" for object
             - robot_window: (B, T, pose_dim) -> FOR PHASE B ONLY, this is the clean robot est (w/ past history)
             - robot_gate: (B,) -> PHASE B ONLY, alpha_bar(t). Ignored unless gate_robot_cond=True.
@@ -586,9 +593,10 @@ class CausalTrajDecoder(nn.Module):
         # diff = goal_pos.reshape(-1, 2).mean(axis=0) - block_kp.reshape(-1, 2).mean(axis=0)
         # dist = np.linalg.norm(x=diff)
         
-        # adaLN cond is t + dist
+        # adaLN cond is t + dist_bg + dist_rb
         y = self.cond_fusion(
-            torch.cat([self.t_embedder(diffusion_t), self.dist_mlp(dist)], dim=-1)
+            torch.cat([self.t_embedder(diffusion_t),
+                       self.dist_bg_mlp(dist_bg), self.dist_rb_mlp(dist_rb)], dim=-1)
         )
 
         spatial_mask = self._spatial_mask(phase=phase, device=device)
@@ -608,7 +616,7 @@ class CausalTrajDecoder(nn.Module):
         return out 
 
     def forward_joint(self, robot_window, t_block_window, diffusion_t,
-                      kp_disp_vec, block_kp_rf, dist):
+                      kp_disp_vec, block_kp_rf, dist_bg, dist_rb):
         """
         Joint forward -> models P(robot, object), no factorization.
         Both trajs are noised at the SAME diffusion_t and denoised together in one pass.
@@ -651,9 +659,10 @@ class CausalTrajDecoder(nn.Module):
 
         kp_disp_t = self.disp_vec_proj(kp_disp_vec.reshape(B, -1, 2)) + self.kp_id_embed(ids)
 
-        # adaLN cond is t + dist
+        # adaLN cond is t + dist_bg + dist_rb
         y = self.cond_fusion(
-            torch.cat([self.t_embedder(diffusion_t), self.dist_mlp(dist)], dim=-1)
+            torch.cat([self.t_embedder(diffusion_t),
+                       self.dist_bg_mlp(dist_bg), self.dist_rb_mlp(dist_rb)], dim=-1)
         )
 
         # ! joint: spatial_mask=None -> robot and box can attend across K freely (both noisy, both denoised)
@@ -669,7 +678,7 @@ class CausalTrajDecoder(nn.Module):
         return robot_eps, box_eps
 
     def forward(self, robot_window, t_block_window, diffusion_t,
-                kp_disp_vec, block_kp_rf, dist,
+                kp_disp_vec, block_kp_rf, dist_bg, dist_rb,
                 robot_window_for_phase_b=None, robot_gate=None, joint=False):
         """
         ! NOTE: training only. Sampling calls forward_phase / forward_joint directly.
@@ -677,7 +686,7 @@ class CausalTrajDecoder(nn.Module):
         args:
             - robot_window: (B, T, robot_pose_dim) -> [clean hist + noisy future at t], robot frame
             - t_block_window: (B, T, t_pose_dim) -> [clean hist + noisy future at t], robot frame
-            - kp_disp_vec / block_kp_rf / dist -> conditioning, see forward_phase
+            - kp_disp_vec / block_kp_rf / dist_bg / dist_rb -> cond, see forward_phase
             - robot_window_for_phase_b: (B, T, robot_pose_dim) -> the phase B robot
               conditioning proxy (robot re-noised to t - step_size). Required unless joint.
             - robot_gate: (B,) alpha_bar(t), only used when gate_robot_cond=True
@@ -690,14 +699,14 @@ class CausalTrajDecoder(nn.Module):
         if joint:
             return self.forward_joint(
                 robot_window, t_block_window, diffusion_t,
-                kp_disp_vec, block_kp_rf, dist
+                kp_disp_vec, block_kp_rf, dist_bg, dist_rb
             )
 
         if robot_window_for_phase_b is None:
             raise ValueError("2-phase training needs robot_window_for_phase_b")
 
         robot_eps = self.forward_phase(
-            robot_window, diffusion_t, kp_disp_vec, block_kp_rf, dist, phase="A",
+            robot_window, diffusion_t, kp_disp_vec, block_kp_rf, dist_bg, dist_rb, phase="A",
         )
 
         # Pin attention logging to Phase A: Phase A's stashed weights live in
@@ -707,7 +716,7 @@ class CausalTrajDecoder(nn.Module):
             block._log_attn = False
 
         block_eps = self.forward_phase(
-            t_block_window, diffusion_t, kp_disp_vec, block_kp_rf, dist, phase="B",
+            t_block_window, diffusion_t, kp_disp_vec, block_kp_rf, dist_bg, dist_rb, phase="B",
             robot_window=robot_window_for_phase_b, robot_gate=robot_gate,
         )
 

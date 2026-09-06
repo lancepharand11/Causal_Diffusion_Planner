@@ -80,6 +80,9 @@ def main():
     parser.add_argument("--num_heads", type=int, default=8)
     parser.add_argument("--num_layers", type=int, default=6)
     parser.add_argument("--guidance_scale", type=float, default=2.0)
+    parser.add_argument("--gate_robot_cond", action="store_true",
+                        default=model_defaults.gate_robot_cond,
+                        help="Interleaved only: fade phase B robot conditioning by alpha_bar(t)")
 
     # diffusion training hyperparams
     parser.add_argument("--epochs", type=int, default=train_defaults.num_epochs)
@@ -104,11 +107,17 @@ def main():
     # occupancy-grid morphological augmentation
     parser.add_argument("--morph_aug_prob", type=float, default=train_defaults.morph_aug_prob)
     parser.add_argument("--morph_aug_kernel", type=int, default=train_defaults.morph_aug_kernel)
+    parser.add_argument("--goal_exclusion_radius", type=float,
+                        default=train_defaults.goal_exclusion_radius,
+                        help="clear a free disk of this radius (m) at the goal in the static map")
     # phase A isolation ablation: keep only NavigateTo (skill_token == 0) samples in the loss
     parser.add_argument("--phase_a_only", action="store_true", default=train_defaults.phase_a_only)
 
     # noise scheduler hyperparams (architectural — must match at eval time)
     parser.add_argument("--scheduler_steps", type=int, default=model_defaults.num_train_timesteps)
+    parser.add_argument("--prediction_type", type=str, default=model_defaults.prediction_type,
+                        choices=["epsilon", "v_prediction"],
+                        help="! v_prediction rules out mpgd guidance at eval, dps only")
     parser.add_argument(
         "--scheduler_beta_schedule",
         type=str,
@@ -144,8 +153,10 @@ def main():
         n_obs_steps=args.n_obs_steps,
         n_future_steps=args.n_future_steps,
         k_nearest=args.k_nearest,
+        gate_robot_cond=args.gate_robot_cond,
         num_train_timesteps=args.scheduler_steps,
         beta_schedule=args.scheduler_beta_schedule,
+        prediction_type=args.prediction_type,
     )
 
     train_cfg = TrainConfig(
@@ -169,6 +180,7 @@ def main():
         pose_jitter_angle_std=args.pose_jitter_angle_std,
         morph_aug_prob=args.morph_aug_prob,
         morph_aug_kernel=args.morph_aug_kernel,
+        goal_exclusion_radius=args.goal_exclusion_radius,
         phase_a_only=args.phase_a_only,
     )
 

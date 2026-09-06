@@ -456,6 +456,7 @@ class CausalTrajDecoder(nn.Module):
                  encoder_fusion_depth=2,
                  mlp_ratio=4.0,
                  no_scene_encoder=False,
+                 gate_robot_cond=False,
                  ):
         super().__init__()
 
@@ -467,6 +468,10 @@ class CausalTrajDecoder(nn.Module):
         self.box_pose_dim = box_pose_dim
         self.window_len = n_obs_steps + n_future_steps
         self.no_scene_encoder = no_scene_encoder
+        self.gate_robot_cond = gate_robot_cond
+
+        # learned "no robot info" vector the phase B robot tokens blend toward
+        self.null_robot = nn.Parameter(torch.zeros(D))
 
         # scene encoder
         if not no_scene_encoder:
@@ -578,6 +583,7 @@ class CausalTrajDecoder(nn.Module):
             block.reset_parameters()
         self.phase_A_final_layer.reset_parameters()
         self.phase_B_final_layer.reset_parameters()
+        nn.init.normal_(self.null_robot, std=0.02)
         nn.init.normal_(self.traj_embedding.weight, std=0.02)
         nn.init.normal_(self.skill_embed.weight, std=0.02)
         nn.init.normal_(self.phase_embed.weight, std=0.02)
@@ -689,7 +695,8 @@ class CausalTrajDecoder(nn.Module):
         return self.scene_encoder(other_box_poses, static_map, movable_map, box_mask)
 
     def forward_phase(self, active_window, diffusion_t, skill_token, goal_pos,
-                      target_pose, robot_pose, scene_dict, phase : str, robot_window=None):
+                      target_pose, robot_pose, scene_dict, phase : str, robot_window=None,
+                      robot_gate=None):
         """
         this is a single phase of the diffusion process
 
@@ -704,6 +711,8 @@ class CausalTrajDecoder(nn.Module):
             - scene_dict: dict with "static", "scene", "scene_kpm" (from encoder_scene)
             - phase: "A" for robot and "B" for object
             - robot_window: (B, T, pose_dim) -> FOR PHASE B ONLY, this is the denoised robot full window (w/ past history)
+            - robot_gate: (B,) alpha_bar(t). PHASE B only, ignored unless gate_robot_cond=True.
+                          ! must be passed at training AND inference time
 
         return: (B, T, pose_dim) noise pred for full window -> caller slices n_obs_steps for future portion
         """
@@ -718,6 +727,12 @@ class CausalTrajDecoder(nn.Module):
 
             robot = robot_window.unsqueeze(2)
             robot = self.robot_proj(robot)  # (B, T, 1, D)
+
+            # at high t the robot proxy is mostly noise -> fade it toward null_robot
+            if self.gate_robot_cond and robot_gate is not None:
+                g = robot_gate.view(-1, 1, 1, 1)
+                robot = g * robot + (1.0 - g) * self.null_robot
+
             box = active_window.unsqueeze(2)
             box = self.box_proj(box)
             x = torch.cat([robot, box], dim=2)
@@ -869,7 +884,7 @@ class CausalTrajDecoder(nn.Module):
     def forward(self, robot_window, obj_window, diffusion_t,
                 skill_token, goal_pose, target_pose, robot_pose, other_box_poses,
                 static_map, movable_map, box_mask, robot_window_for_phase_b=None,
-                joint=False):
+                robot_gate=None, joint=False):
         """
         ! NOTE: use for training only
         Models P(robot) and P(object | robot).
@@ -881,6 +896,7 @@ class CausalTrajDecoder(nn.Module):
         target_pose: (B, box_pose_dim) -> WORLD-frame target box pose at obs_step (adaLN cond)
         robot_pose: (B, 3) -> WORLD-frame robot pose at obs_step, anchors the local robot frame
         robot_window_for_phase_b: (B, To + Ta, robot_pose_dim) -> robot noised to the next (more denoised) timestep.
+        robot_gate: (B,) alpha_bar(t), only used when gate_robot_cond=True
         joint: if True -> single joint pass (no factorization). Both windows are noisy at the
                same diffusion_t and denoised together. Goes through forward_joint.
         """
@@ -917,7 +933,8 @@ class CausalTrajDecoder(nn.Module):
             object_eps[idx] = self.forward_phase(
                 obj_window[idx], diffusion_t[idx], skill_token[idx], goal_pose[idx],
                 target_pose[idx], robot_pose[idx], scene_dict_b, phase="B",
-                robot_window=robot_window_for_phase_b[idx]
+                robot_window=robot_window_for_phase_b[idx],
+                robot_gate=None if robot_gate is None else robot_gate[idx],
             ).to(object_eps.dtype)
 
         return robot_eps, object_eps  # NOTE: both (B, To + Ta, pose_dim) so truncate to n_future_steps

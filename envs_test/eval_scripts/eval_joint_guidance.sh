@@ -2,10 +2,10 @@
 #SBATCH --job-name=eval_joint_guid
 #SBATCH --nodes=1
 #SBATCH --tasks-per-node=1
-#SBATCH --gres=gpu:1
+#SBATCH --gres=gpu:l40s:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
-#SBATCH --time=40:00:00
+#SBATCH --time=65:00:00
 #SBATCH --mail-user=l2pharan@uwaterloo.ca
 #SBATCH --mail-type=ALL
 
@@ -66,14 +66,13 @@ export PYTHONPATH="$REPO_ROOT:$PYTHONPATH"
 
 # ! same ckpt as eval_joint_no_guidance.sh -> joint_guided reuses the joint
 # checkpoint; only the inference sampler differs
-CKPT="multi_box_planner_ckpts/20260513-2237_4_ddim_joint/epoch_0080.pt"
+CKPT="multi_box_planner_ckpts/joint_v_pred/epoch_0050.pt"
 
-TOLERANCES=(0.04 0.02 0.01)
+TOLERANCES=(0.04 0.02)
 
 N_EPISODES=50
-SEED=42
+SEEDS=(42 1000 2000)
 
-EVAL_ROOT="$SCRATCH/eval/joint_guidance/${SLURM_JOB_ID}"
 # ENV_SCRIPTS=(
 #     "envs_test/training_dist_1_env.py"
 #     "envs_test/training_dist_2_env.py"
@@ -88,24 +87,28 @@ ENV_SCRIPTS=(
 [ -z "$CKPT" ] && { echo "Set CKPT in the script (TODO/IMP)"; exit 1; }
 ls -l "$CKPT" || { echo "Missing ckpt: $CKPT"; exit 1; }
 
-for env_script in "${ENV_SCRIPTS[@]}"; do
-    env_name=$(basename "$env_script" .py)
-    out_dir="$EVAL_ROOT/${env_name}"
-    mkdir -p "$out_dir"
-    for tol in "${TOLERANCES[@]}"; do
-        echo "=== env=$env_name tol=$tol ==="
-        python3 -u "$env_script" \
-            --model_type joint_guided \
-            --ckpt_path "$CKPT" \
-            --trained_ddp \
-            --apply_guidance \
-            --n_episodes "$N_EPISODES" \
-            --goal_tolerance "$tol" \
-            --seed "$SEED" \
-            --assignment tsp \
-            --eval_out_dir "$out_dir" \
-            || echo "WARN: env=$env_name tol=$tol failed; continuing"
+for seed in "${SEEDS[@]}"; do
+    EVAL_ROOT="$SCRATCH/eval/joint_guidance/${SLURM_JOB_ID}_seed${seed}"
+    for env_script in "${ENV_SCRIPTS[@]}"; do
+        env_name=$(basename "$env_script" .py)
+        out_dir="$EVAL_ROOT/${env_name}"
+        mkdir -p "$out_dir"
+        for tol in "${TOLERANCES[@]}"; do
+            echo "=== seed=$seed env=$env_name tol=$tol ==="
+            python3 -u "$env_script" \
+                --model_type joint_guided \
+                --ckpt_path "$CKPT" \
+                --trained_ddp \
+                --apply_guidance \
+                --n_episodes "$N_EPISODES" \
+                --goal_tolerance "$tol" \
+                --seed "$seed" \
+                --assignment tsp \
+                --eval_out_dir "$out_dir" \
+                --deterministic \
+                || echo "WARN: seed=$seed env=$env_name tol=$tol failed; continuing"
+        done
     done
 done
 
-echo "Done. Eval outputs under: $EVAL_ROOT"
+echo "Done. Eval outputs under: $SCRATCH/eval/joint_guidance/${SLURM_JOB_ID}_seed*"

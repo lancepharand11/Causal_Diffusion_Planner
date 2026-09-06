@@ -37,6 +37,7 @@ class JointDiffusionPlanner(PushTDiffusionBase):
                             block_kp_norm: torch.Tensor,
                             kp_disp_norm: torch.Tensor,
                             dist_norm: torch.Tensor,
+                            dist_rb_norm: torch.Tensor,
                             use_ema: bool = True,
                             generator=None,
                             **guidance_kwargs,
@@ -76,7 +77,7 @@ class JointDiffusionPlanner(PushTDiffusionBase):
             with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
                 robot_eps_full, block_eps_full = model.forward_joint(
                     robot_window, block_window, t_batch,
-                    kp_disp_norm, block_kp_norm, dist_norm,
+                    kp_disp_norm, block_kp_norm, dist_norm, dist_rb_norm,
                 )
 
             robot_out = robot_eps_full[:, To:].float()

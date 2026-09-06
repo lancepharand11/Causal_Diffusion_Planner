@@ -236,6 +236,16 @@ class PushTDiffusionBase:
                 consume_prefix_in_state_dict_if_present(sd, prefix="module.")
             module.load_state_dict(sd)
 
+        # ! cond_fusion went 2*D -> 3*D when dist_rb joined the adaLN cond, so anything
+        # trained before that will not load. Say why instead of dumping a shape mismatch
+        # ! the normalizer state_dict flattens to 'params_dict.dist_rb.scale' etc, so a bare
+        # membership test matches nothing and rejects VALID checkpoints too -> substring
+        if not any("dist_rb" in k for k in diff_ckpt.get("normalizer", {})):
+            raise ValueError(
+                f"{diff_model_path} predates dist_rb conditioning -> its normalizer has no "
+                "'dist_rb' key and cond_fusion is 2*D not 3*D. Retrain, or check out the "
+                "commit before dist_rb was added to interleave/joint.")
+
         _load(diff_ckpt["model"], policy.model)
         _load(diff_ckpt["ema_model"], policy.ema_model)
 
@@ -298,6 +308,8 @@ class PushTDiffusionBase:
             'block_kp': batch['block_kp'].float(),
             'kp_disp': batch['kp_disp'].float(),
             'dist': batch['dist'].float(),
+            # ! NEW: agent -> block centroid, the second adaLN scalar
+            'dist_rb': batch['dist_rb'].float(),
         })
 
     # ********* loss *********
@@ -312,7 +324,8 @@ class PushTDiffusionBase:
         target_traj = nbatch['target_traj']
         block_kp = nbatch['block_kp']
         kp_disp = nbatch['kp_disp']
-        dist = nbatch['dist']
+        dist = nbatch['dist']  # block centroid -> goal
+        dist_rb = nbatch['dist_rb']  # agent -> block centroid
 
         B = robot_traj.shape[0]
         To = self.n_obs_steps
@@ -342,7 +355,8 @@ class PushTDiffusionBase:
                     diffusion_t=timesteps,
                     kp_disp_vec=kp_disp,
                     block_kp_rf=block_kp,
-                    dist=dist,
+                    dist_bg=dist,
+                    dist_rb=dist_rb,
                     robot_window_for_phase_b=None,
                     robot_gate=self.robot_gate(timesteps),
                     joint=self.JOINT
@@ -355,7 +369,7 @@ class PushTDiffusionBase:
             with torch.no_grad():
                 with torch.autocast(device_type=device.type, dtype=self.amp_dtype):
                     robot_out = core.forward_phase(
-                        robot_window, timesteps, kp_disp, block_kp, dist, phase="A",
+                        robot_window, timesteps, kp_disp, block_kp, dist, dist_rb, phase="A",
                     )[:, To:].float()
                 if self.prediction_type == "v_prediction":
                     robot_x0_hat = self.tweedie_x0(robot_noised, None, alpha_bar, v_pred=robot_out)
@@ -379,7 +393,8 @@ class PushTDiffusionBase:
                     diffusion_t=timesteps,
                     kp_disp_vec=kp_disp,
                     block_kp_rf=block_kp,
-                    dist=dist,
+                    dist_bg=dist,
+                    dist_rb=dist_rb,
                     robot_window_for_phase_b=robot_cond_window,
                     robot_gate=self.robot_gate(timesteps),
                     joint=False,

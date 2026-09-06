@@ -14,6 +14,9 @@ class EvalConfig:
     # normalization when the costs are effectively satisfied.
     cost_tol: float = 5e-4
     seed: int = 42
+    # ! must match TrainConfig.goal_exclusion_radius of the checkpoint, or the static map
+    # differs between train and eval. on the base config so `joint` gets it too
+    goal_exclusion_radius: float = 0.1
     # override the checkpoint's no_scene_encoder flag at eval time. None -> use whatever
     # was saved in the checkpoint's model_cfg (or ModelConfig default for legacy ckpts)
     no_scene_encoder: Optional[bool] = False

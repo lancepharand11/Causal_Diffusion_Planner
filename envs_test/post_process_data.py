@@ -22,7 +22,7 @@ Per-run, groups by (model_name, tolerance) and reports:
     - Inference latency (ms)   (mean, IQR, min, max)    pooled
     - Steps to completion      (mean, IQR, min, max)    success eps only
     - Wall-time s to complete  (mean, IQR, min, max)    success eps only
-    - Boxes-placed fraction    (mean, IQR, std, n, min, max)
+    - Boxes-placed fraction    (mean, IQR, std, n, min, max) + 95% CI over episodes
     - Robot-wall coll / ep     (mean, IQR, min, max)
     - Object-wall coll / ep    (mean, IQR, min, max)
     - Failure-mode counts      (timeout, placed_box_knocked, success)
@@ -80,6 +80,14 @@ def _stats(arr, want=("mean", "iqr", "min", "max")):
         out["std"] = float(a.std(ddof=1)) if len(a) > 1 else float("nan")
     if "n" in want:
         out["n"] = int(len(a))
+    # 95% CI on the mean. episodes are the independent unit so n = #episodes
+    if "ci95" in want:
+        if len(a) > 1:
+            sem = a.std(ddof=1) / np.sqrt(len(a))
+            out["ci95_lo"] = float(a.mean() - 1.96 * sem)
+            out["ci95_hi"] = float(a.mean() + 1.96 * sem)
+        else:
+            out["ci95_lo"] = out["ci95_hi"] = float("nan")
     if "min" in want:
         out["min"] = float(a.min())
     if "max" in want:
@@ -235,7 +243,7 @@ def summarize_run(jsonl_path):
                    / df["n_boxes_total"].to_numpy(dtype=np.float64))
     else:
         bp_frac = df["boxes_placed_frac"].to_numpy(dtype=np.float64)
-    bp_stats = _stats(bp_frac, want=("mean", "iqr", "std", "n", "min", "max"))
+    bp_stats = _stats(bp_frac, want=("mean", "iqr", "std", "n", "ci95", "min", "max"))
 
     # wall collisions -> robot + object channels kept separate
     rw = df["wall_collisions_robot"].to_numpy(dtype=np.float64)
@@ -316,8 +324,12 @@ def print_summary(s):
          s["steps_to_complete"], ["mean", "iqr", "min", "max"])
     _row("Wall time s (success eps)",
          s["wall_time_to_complete_s"], ["mean", "iqr", "min", "max"])
+    bp = s["boxes_placed_frac"]
+    print(f"  Boxes placed fraction: {_fmt(bp.get('mean'))} "
+          f"(95% CI: [{_fmt(bp.get('ci95_lo'))}, {_fmt(bp.get('ci95_hi'))}], "
+          f"n={bp.get('n', 0)} episodes)")
     _row("Boxes placed fraction",
-         s["boxes_placed_frac"], ["mean", "iqr", "min", "max"])
+         bp, ["mean", "iqr", "min", "max"])
     _row("Wall collisions: robot/ep",
          s["wall_coll_robot"], ["mean", "iqr", "min", "max"])
     _row("Wall collisions: object/ep",

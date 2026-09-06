@@ -53,10 +53,10 @@ echo "================="
 
 export PYTHONPATH="$REPO_ROOT:$PYTHONPATH"
 
-TOLERANCES=(0.04 0.02 0.01)
+TOLERANCES=(0.04 0.02)
+SEEDS=(42 1000 2000)
 
 N_EPISODES=50
-SEED=42
 
 NAV_MODE=guide
 
@@ -65,7 +65,8 @@ N_SAMPLES=64
 N_ITERS=5
 N_ELITE=6
 
-EVAL_ROOT="$SCRATCH/eval/cem/${NAV_MODE}/${SLURM_JOB_ID}"
+# OLD: single EVAL_ROOT for all seeds; now set per-seed inside the loop below
+# EVAL_ROOT="$SCRATCH/eval/cem/${NAV_MODE}/${SLURM_JOB_ID}"
 
 ENV_SCRIPTS=(
     "envs_test/pallet_staging_env.py"
@@ -73,25 +74,28 @@ ENV_SCRIPTS=(
     "envs_test/U_shape_env.py"
 )
 
-for env_script in "${ENV_SCRIPTS[@]}"; do
-    env_name=$(basename "$env_script" .py)
-    out_dir="$EVAL_ROOT/${env_name}"
-    mkdir -p "$out_dir"
-    for tol in "${TOLERANCES[@]}"; do
-        echo "=== env=$env_name tol=$tol nav=$NAV_MODE N=$N_SAMPLES it=$N_ITERS ==="
-        python3 -u "$env_script" \
-            --model_type cem \
-            --n_episodes "$N_EPISODES" \
-            --goal_tolerance "$tol" \
-            --assignment tsp \
-            --cem_n_samples "$N_SAMPLES" \
-            --cem_n_iters "$N_ITERS" \
-            --cem_n_elite "$N_ELITE" \
-            --cem_nav_mode "$NAV_MODE" \
-            --seed "$SEED" \
-            --eval_out_dir "$out_dir" \
-            || echo "WARN: env=$env_name tol=$tol failed; continuing"
+for seed in "${SEEDS[@]}"; do
+    EVAL_ROOT="$SCRATCH/eval/cem/${NAV_MODE}/${SLURM_JOB_ID}_seed${seed}"
+    for env_script in "${ENV_SCRIPTS[@]}"; do
+        env_name=$(basename "$env_script" .py)
+        out_dir="$EVAL_ROOT/${env_name}"
+        mkdir -p "$out_dir"
+        for tol in "${TOLERANCES[@]}"; do
+            echo "=== seed=$seed env=$env_name tol=$tol nav=$NAV_MODE N=$N_SAMPLES it=$N_ITERS ==="
+            python3 -u "$env_script" \
+                --model_type cem \
+                --n_episodes "$N_EPISODES" \
+                --goal_tolerance "$tol" \
+                --assignment tsp \
+                --cem_n_samples "$N_SAMPLES" \
+                --cem_n_iters "$N_ITERS" \
+                --cem_n_elite "$N_ELITE" \
+                --cem_nav_mode "$NAV_MODE" \
+                --seed "$seed" \
+                --eval_out_dir "$out_dir" \
+                || echo "WARN: seed=$seed env=$env_name tol=$tol failed; continuing"
+        done
     done
 done
 
-echo "Done. Eval outputs under: $EVAL_ROOT"
+echo "Done. Eval outputs under: $SCRATCH/eval/cem/${NAV_MODE}/${SLURM_JOB_ID}_seed*"
