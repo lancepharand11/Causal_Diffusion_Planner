@@ -9,7 +9,6 @@ import torch.distributed as dist
 
 from trajectory_planner.diffusion_core import ModelConfig, TrainConfig
 from trajectory_planner.eval_config import SequentialEvalConfig, InterleaveEvalConfig
-from trajectory_planner.sequential_diffusion import SequentialDiffusionPlanner
 from trajectory_planner.interleave_diffusion import InterleaveDiffusionPlanner
 
 
@@ -83,6 +82,12 @@ def main():
     parser.add_argument("--gate_robot_cond", action="store_true",
                         default=model_defaults.gate_robot_cond,
                         help="Interleaved only: fade phase B robot conditioning by alpha_bar(t)")
+    parser.add_argument("--indep_phase_t", action="store_true",
+                        default=model_defaults.indep_phase_t,
+                        help="Interleaved only: DF-style training. Phase A and phase B draw "
+                             "independent timesteps and phase B is told phase A's level through "
+                             "adaLN, so it can learn how much to trust the robot conditioning. "
+                             "Independent of --gate_robot_cond")
 
     # diffusion training hyperparams
     parser.add_argument("--epochs", type=int, default=train_defaults.num_epochs)
@@ -127,6 +132,9 @@ def main():
 
     args = parser.parse_args()
 
+    if args.indep_phase_t and not args.interleaved:
+        parser.error("--indep_phase_t only applies to the interleaved planner (--interleaved)")
+
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
@@ -154,6 +162,7 @@ def main():
         n_future_steps=args.n_future_steps,
         k_nearest=args.k_nearest,
         gate_robot_cond=args.gate_robot_cond,
+        indep_phase_t=args.indep_phase_t,
         num_train_timesteps=args.scheduler_steps,
         beta_schedule=args.scheduler_beta_schedule,
         prediction_type=args.prediction_type,
@@ -191,13 +200,6 @@ def main():
             guidance_scale=args.guidance_scale,
             seed=args.seed,
         )
-    else:
-        PlannerClass = SequentialDiffusionPlanner
-        eval_cfg = SequentialEvalConfig(
-            num_inference_steps=args.num_inference_steps,
-            guidance_scale=args.guidance_scale,
-            seed=args.seed,
-        )
 
     policy = PlannerClass(
         model_cfg=model_cfg,
@@ -207,6 +209,8 @@ def main():
     )
 
     mode = "interleaved DDIM" if args.interleaved else "sequential DDIM"
+    if args.indep_phase_t:
+        mode += f" (independent phase timesteps, gate_robot_cond={args.gate_robot_cond})"
 
     if rank in (0, None):
         print(f"[Model] trainable params: {count_params(policy.model):,}", flush=True)

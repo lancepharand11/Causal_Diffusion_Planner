@@ -1,3 +1,5 @@
+import math
+
 import torch
 
 from trajectory_planner.diffusion_core import (
@@ -70,6 +72,23 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
         return scheduler.final_alpha_cumprod.to(device)
 
     @staticmethod
+    def _reduce_object_risk(cost_nk: torch.Tensor,
+                            mode: str = 'mean',
+                            beta: float = 0.75) -> torch.Tensor:
+        """
+        Reduce a (N, K) cost matrix -> (N,) score per robot plan.
+            mean: expected outcome under p(tau_O | tau_R_n)
+            cvar: mean of the worst (1 - beta) fraction of the K samples
+        """
+        if mode == 'mean':
+            return cost_nk.mean(dim=1)
+        if mode == 'cvar':
+            # k_tail clamps to >= 1 -> beta near 1 at small K degenerates to the max
+            k_tail = max(1, math.ceil((1.0 - beta) * cost_nk.shape[1]))
+            return cost_nk.topk(k_tail, dim=1).values.mean(dim=1)
+        raise ValueError(f"risk_reduce must be 'mean' or 'cvar', got {mode!r}")
+
+    @staticmethod
     def _mpgd_rescale(x0_corr, eps, alpha_bar_t, alpha_bar_prev, eta=0.0, generator=None):
         """
         MPGD Eq. 6 rescale of a corrected x0 estimate
@@ -107,7 +126,8 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
                             generator=None,
                             apply_guidance: bool = True,
                             guidance_method: str = None,
-                            return_cost: bool = False,
+                            best_of_n: bool = False,
+                            n_object_samples: int = 1,
                             ):
         """
         args:
@@ -127,13 +147,24 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
             apply_guidance: if True, run goal-conditioned guidance through Phase B.
                             ! runs for every skill -> only the push terms are masked by
                             skill_token != 0, per-sample inside guidance_cost
-            return_cost: also return the per-sample (B,) cost, for ranking a best-of-N batch
+            best_of_n: rank the B samples in this batch by guidance_cost and also return
+                       the per-sample (B,) cost. Denoising stays UNGUIDED -> the cost only
+                       scores the finished plan, it never steers it. Mutually exclusive
+                       with apply_guidance. Phase B still runs (unguided) so the object
+                       rollout the cost needs exists.
+            n_object_samples: K. risk-aware best-of-N -> draw K object chains per robot plan
+                       from p(tau_O | tau_R_n) and reduce their K costs with
+                       eval_cfg.risk_reduce ('mean' or 'cvar'). The robot chain stays at
+                       batch N, Phase B runs at N*K. K=1 is plain best-of-N, bit-exact.
 
-        Returns: normalized -> robot_future (B, Tp, robot_pose_dim), object_future (B, Tp, box_pose_dim)
-                 plus cost (B,) when return_cost
+        Returns: normalized -> robot_future (N, Tp, robot_pose_dim),
+                 object_future (N*K, Tp, box_pose_dim) [row n*K + k]
+                 plus the reduced per-plan cost (N,) when best_of_n.
+                 K > 1 also leaves the raw (N, K) matrix on self.last_cost_matrix.
         """
-        if return_cost and not apply_guidance:
-            raise ValueError("return_cost needs apply_guidance -> no cost to rank on otherwise")
+
+        if best_of_n and apply_guidance:
+            raise ValueError("best_of_n is the unguided path -> pass apply_guidance=False")
 
         device = self.device
         model = self.ema_model if use_ema else self.model
@@ -143,37 +174,55 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
         scheduler = self.noise_scheduler
         scheduler.set_timesteps(self.num_inference_steps, device=device)
 
+        indep_t = self.model_cfg.indep_phase_t
+
         scene_dict = model.encoder_scene(movable_positions, static_map, movable_map, box_mask)
 
-        robot_future = torch.randn((B, Tp, self.robot_pose_dim), device=device, generator=generator)
-        object_future = torch.randn((B, Tp, self.box_pose_dim), device=device, generator=generator)
+        # "risk-aware" best-of-N: N robot plans x K object chains
+        N = B
+        K = int(n_object_samples) if (skill_token != 0).any() else 1
+        if K > 1 and not best_of_n:
+            raise ValueError("n_object_samples > 1 is the best_of_n path -> pass best_of_n=True")
 
-        # guidance setup
-        if apply_guidance:
+        robot_future = torch.randn((N, Tp, self.robot_pose_dim), device=device, generator=generator)
+        # N*K independent object seeds -> the K chains of one plan diverge from their init noise
+        object_future = torch.randn((N * K, Tp, self.box_pose_dim), device=device, generator=generator)
+
+        # Phase B conditioning at N*K, built once. K = 1 is the og
+        rep_k = (lambda x: x.repeat_interleave(K, dim=0)) if K > 1 else (lambda x: x)
+        robot_hist_b = rep_k(robot_history_norm)
+        target_hist_b = rep_k(target_history_norm)
+        skill_token_b, goal_b = rep_k(skill_token), rep_k(goal_pose)
+        target_b, robot_pose_b = rep_k(target_pose), rep_k(robot_pose)
+        scene_dict_b = ({k: (rep_k(v) if torch.is_tensor(v) else v)
+                         for k, v in scene_dict.items()} if K > 1 else scene_dict)
+
+        # cost setup
+        needs_cost = apply_guidance or best_of_n
+        if needs_cost:
             ec = self.eval_cfg
-            if guidance_method is None:
-                guidance_method = getattr(ec, 'guidance_method', 'mpgd')
-            assert guidance_method in ('mpgd', 'dps'), \
-                f"guidance_method must be 'mpgd' or 'dps', got {guidance_method!r}"
-
-            T_train = scheduler.config.num_train_timesteps
-            guidance_start_t = int(T_train * self.guidance_start_frac)
-
-            # MPGD-only: stop early so eps_theta can try to clean up off-manifold drift
-            # DPS re-projects via eps_theta at every iteration so end_frac is ignored
-            if guidance_method == 'mpgd':
-                guidance_end_t = int(T_train * getattr(ec, 'guidance_end_frac', 0.0))
-            else:
-                guidance_end_t = 0
-
             is_push = (skill_token != 0)
 
-            # step sizes (per-term)
-            c_place = (ec.c_place if ec.c_place is not None else self.guidance_scale)
-            c_pred = (ec.c_pred if ec.c_pred is not None else self.guidance_scale)
-            c_coll_b = (ec.c_coll_b if ec.c_coll_b is not None else self.guidance_scale)
-            c_coll_r = (ec.c_coll_r if ec.c_coll_r is not None else self.guidance_scale)
-            c_retreat = (ec.c_retreat if ec.c_retreat is not None else self.guidance_scale)
+            if apply_guidance:
+                if guidance_method is None:
+                    guidance_method = getattr(ec, 'guidance_method', 'mpgd')
+                assert guidance_method in ('mpgd', 'dps'), \
+                    f"guidance_method must be 'mpgd' or 'dps', got {guidance_method!r}"
+
+                T_train = scheduler.config.num_train_timesteps
+                guidance_start_t = int(T_train * self.guidance_start_frac)
+
+                if guidance_method == 'mpgd':
+                    guidance_end_t = int(T_train * getattr(ec, 'guidance_end_frac', 0.0))
+                else:
+                    guidance_end_t = 0
+
+                # step sizes (per-term)
+                c_place = (ec.c_place if ec.c_place is not None else self.guidance_scale)
+                c_pred = (ec.c_pred if ec.c_pred is not None else self.guidance_scale)
+                c_coll_b = (ec.c_coll_b if ec.c_coll_b is not None else self.guidance_scale)
+                c_coll_r = (ec.c_coll_r if ec.c_coll_r is not None else self.guidance_scale)
+                c_retreat = (ec.c_retreat if ec.c_retreat is not None else self.guidance_scale)
 
             # ! lock push axis from current obs before the loop
             geom_delta = goal_pose[..., :2] - target_pose[..., :2]
@@ -206,7 +255,7 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
 
         step_size = scheduler.config.num_train_timesteps // self.num_inference_steps
 
-        cost = None  # (B,) from the last guided step -> ranks a best-of-N batch
+        cost = None  # (B,)
 
         for t in scheduler.timesteps:
             timestep = int(t.item())
@@ -277,23 +326,29 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
                     target_pose, robot_pose, scene_dict,
                     robot_window=robot_cond_window,
                     robot_gate=self.robot_gate(t_batch),
+                    robot_t=t_batch if indep_t else None,
                 )
                 obj_out = obj_out_full[:, To:].float()
                 if self.prediction_type == "epsilon":
                     obj_x0_hat = self.tweedie_x0(object_future, obj_out, alpha_bar_t)
                 elif self.prediction_type == "v_prediction":
                     obj_x0_hat = self.tweedie_x0(object_future, None, alpha_bar_t, v_pred=obj_out)
-            elif apply_guidance and is_push.any():
+            elif needs_cost and is_push.any():
                 # outside the guidance window -> keep denoising the object so the first
-                # guided step sees a formed obj_x0_hat instead of noise
+                # guided step sees a formed obj_x0_hat instead of noise.
+                # under best_of_n this is the ONLY object path -> it runs every step and
+                # produces the rollout the ranking cost scores
                 with torch.no_grad():
-                    robot_cond_window = torch.cat([robot_history_norm, robot_x0_hat], dim=1)
-                    obj_window = torch.cat([target_history_norm, object_future], dim=1)
+                    # the K rows of plan n share its robot x0 and keep their own object chain
+                    t_batch_b = torch.full((N * K,), timestep, device=device, dtype=torch.long)
+                    robot_cond_window = torch.cat([robot_hist_b, rep_k(robot_x0_hat)], dim=1)
+                    obj_window = torch.cat([target_hist_b, object_future], dim=1)
                     obj_out_full = self._phase_forward(
-                        model, "B", obj_window, t_batch, skill_token, goal_pose,
-                        target_pose, robot_pose, scene_dict,
+                        model, "B", obj_window, t_batch_b, skill_token_b, goal_b,
+                        target_b, robot_pose_b, scene_dict_b,
                         robot_window=robot_cond_window,
-                        robot_gate=self.robot_gate(t_batch),
+                        robot_gate=self.robot_gate(t_batch_b),
+                        robot_t=t_batch_b if indep_t else None,
                     )
                     obj_out = obj_out_full[:, To:].float()
 
@@ -427,19 +482,37 @@ class InterleaveDiffusionPlanner(DiffusionPlannerBase):
             # object DDIM step
             # detach in case obj_out came from the grad-enabled Phase B
             # obj_out is None when Phase B was skipped (NavigateTo) -> no DDIM step
-            if apply_guidance and obj_out is not None:
+            if needs_cost and obj_out is not None:
                 object_future = scheduler.step(
                     obj_out.detach(), timestep, object_future, eta=self.ddim_eta,
                 ).prev_sample
 
-        if apply_guidance:
+        if needs_cost:
             # ! NavigateTo: box is stationary so clamp obj prediction to last observed pose
             nav_mask = (skill_token == 0)
             if nav_mask.any():
-                last_obj = target_history_norm[:, -1:].expand(B, Tp, self.box_pose_dim).contiguous()
-                object_future = torch.where(nav_mask[:, None, None], last_obj, object_future)
-            if return_cost:
-                return robot_future, object_future, None if cost is None else cost.detach()
+                last_obj = target_hist_b[:, -1:].expand(N * K, Tp, self.box_pose_dim).contiguous()
+                object_future = torch.where(rep_k(nav_mask)[:, None, None], last_obj, object_future)
+            
+            if best_of_n:
+                plan_cost = self.score_plans(
+                    rep_k(robot_future), object_future,
+                    target_pose=target_b, goal_pose=goal_b, robot_pose=robot_pose_b,
+                    skill_token=skill_token_b, static_map=rep_k(static_map),
+                    sdf_field=rep_k(sdf_field), m_retreat=rep_k(m_retreat),
+                    fixed_d_hat=rep_k(fixed_d_hat),
+                )
+                if K > 1:
+                    self.last_cost_matrix = plan_cost.view(N, K)
+                    plan_cost = self._reduce_object_risk(
+                        self.last_cost_matrix,
+                        mode=getattr(self.eval_cfg, 'risk_reduce', 'mean'),
+                        beta=getattr(self.eval_cfg, 'cvar_beta', 0.75),
+                    )
+                else:
+                    self.last_cost_matrix = None
+                return robot_future, object_future, plan_cost
+            
             return robot_future, object_future
 
         return robot_future, None

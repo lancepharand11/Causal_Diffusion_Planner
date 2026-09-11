@@ -457,6 +457,7 @@ class CausalTrajDecoder(nn.Module):
                  mlp_ratio=4.0,
                  no_scene_encoder=False,
                  gate_robot_cond=False,
+                 indep_phase_t=False,
                  ):
         super().__init__()
 
@@ -469,6 +470,7 @@ class CausalTrajDecoder(nn.Module):
         self.window_len = n_obs_steps + n_future_steps
         self.no_scene_encoder = no_scene_encoder
         self.gate_robot_cond = gate_robot_cond
+        self.indep_phase_t = indep_phase_t
 
         # learned "no robot info" vector the phase B robot tokens blend toward
         self.null_robot = nn.Parameter(torch.zeros(D))
@@ -511,6 +513,8 @@ class CausalTrajDecoder(nn.Module):
         # adaLn global cond: skill + timestep + goal + target current pose
         self.skill_embed = nn.Embedding(num_skills, D)
         self.t_embedder = TimestepEmbedder(D)
+        # phase B also needs phase A's timestep -> tells it how noisy its robot conditioning is
+        self.robot_t_embedder = TimestepEmbedder(D) if indep_phase_t else None
         self.cond_fusion = nn.Sequential(
             nn.Linear(3*D, D), 
             nn.GELU(), 
@@ -590,6 +594,9 @@ class CausalTrajDecoder(nn.Module):
         nn.init.xavier_uniform_(self.temporal_pos_emb.data.view(-1, self.D))
         nn.init.normal_(self.t_embedder.mlp[0].weight, std=0.02)
         nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
+        if self.robot_t_embedder is not None:
+            nn.init.normal_(self.robot_t_embedder.mlp[0].weight, std=0.02)
+            nn.init.normal_(self.robot_t_embedder.mlp[2].weight, std=0.02)
 
     def _spatial_mask(self, phase : str, device):
         """
@@ -696,7 +703,7 @@ class CausalTrajDecoder(nn.Module):
 
     def forward_phase(self, active_window, diffusion_t, skill_token, goal_pos,
                       target_pose, robot_pose, scene_dict, phase : str, robot_window=None,
-                      robot_gate=None):
+                      robot_gate=None, robot_t=None):
         """
         this is a single phase of the diffusion process
 
@@ -713,6 +720,10 @@ class CausalTrajDecoder(nn.Module):
             - robot_window: (B, T, pose_dim) -> FOR PHASE B ONLY, this is the denoised robot full window (w/ past history)
             - robot_gate: (B,) alpha_bar(t). PHASE B only, ignored unless gate_robot_cond=True.
                           ! must be passed at training AND inference time
+            - robot_t: (B,) phase A's timestep. PHASE B only, ignored unless indep_phase_t=True.
+                       diffusion_t is then phase B's OWN timestep and robot_t is the noise
+                       level of robot_window -> both go into adaLN
+                       ! must be passed at training AND inference time
 
         return: (B, T, pose_dim) noise pred for full window -> caller slices n_obs_steps for future portion
         """
@@ -779,6 +790,11 @@ class CausalTrajDecoder(nn.Module):
         y = self.cond_fusion(
             torch.cat([self.skill_embed(skill_token), self.t_embedder(diffusion_t), self.dist_mlp(dist)], dim=-1)
         )
+
+        # phase B under independent timesteps: add phase A's level so the model can learn
+        # how far to trust the robot conditioning at this (robot_t, own t) pair
+        if self.robot_t_embedder is not None and robot_t is not None:
+            y = y + self.robot_t_embedder(robot_t)
 
         spatial_mask = self._spatial_mask(phase=phase, device=device)
         for block in self.blocks:
@@ -884,7 +900,7 @@ class CausalTrajDecoder(nn.Module):
     def forward(self, robot_window, obj_window, diffusion_t,
                 skill_token, goal_pose, target_pose, robot_pose, other_box_poses,
                 static_map, movable_map, box_mask, robot_window_for_phase_b=None,
-                robot_gate=None, joint=False):
+                robot_gate=None, joint=False, obj_diffusion_t=None):
         """
         ! NOTE: use for training only
         Models P(robot) and P(object | robot).
@@ -899,6 +915,9 @@ class CausalTrajDecoder(nn.Module):
         robot_gate: (B,) alpha_bar(t), only used when gate_robot_cond=True
         joint: if True -> single joint pass (no factorization). Both windows are noisy at the
                same diffusion_t and denoised together. Goes through forward_joint.
+        obj_diffusion_t: (B,) phase B's OWN timestep when indep_phase_t=True. diffusion_t then
+               only sets phase A's level and is handed to phase B as robot_t. None -> both
+               phases share diffusion_t (original behavior).
         """
         # joint dispatch -> still routed through forward() so DDP grad sync stays intact
         if joint:
@@ -930,11 +949,16 @@ class CausalTrajDecoder(nn.Module):
             scene_dict_b = None if scene_dict is None else {
                 k: (None if v is None else v[idx]) for k, v in scene_dict.items()
             }
+            # OLD: obj_window[idx], diffusion_t[idx] -> both phases shared one timestep.
+            # under indep_phase_t phase B runs at obj_diffusion_t and gets diffusion_t
+            # (phase A's level) as robot_t so adaLN sees the pair
+            t_b = diffusion_t if obj_diffusion_t is None else obj_diffusion_t
             object_eps[idx] = self.forward_phase(
-                obj_window[idx], diffusion_t[idx], skill_token[idx], goal_pose[idx],
+                obj_window[idx], t_b[idx], skill_token[idx], goal_pose[idx],
                 target_pose[idx], robot_pose[idx], scene_dict_b, phase="B",
                 robot_window=robot_window_for_phase_b[idx],
                 robot_gate=None if robot_gate is None else robot_gate[idx],
+                robot_t=None if obj_diffusion_t is None else diffusion_t[idx],
             ).to(object_eps.dtype)
 
         return robot_eps, object_eps  # NOTE: both (B, To + Ta, pose_dim) so truncate to n_future_steps

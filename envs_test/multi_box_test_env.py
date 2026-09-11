@@ -1084,9 +1084,12 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
              assignment_strategy="greedy", debug_plot_no_guidance=False,
              n_comp=None, b_s=40, top_n=5, probe_b_s=4, cfg_scale=2.0,
              guidance_method=None, sam_cfg_path=None,
-             eval_out_dir=None, plan_batch_size=1, deterministic=False,
-             truncate_to_crop=True,
-             cem_n_samples=64, cem_n_iters=4, cem_n_elite=8, cem_nav_mode="guide"):
+             eval_out_dir=None, plan_batch_size=1, n_object_samples=1,
+             deterministic=False, debug=False,
+             n_cost_samples=None, boltzmann_lambda=None, obj_eval_t_frac=None,
+             truncate_to_crop=True, n_action_steps=None, plan_select="cost",
+             cem_n_samples=64, cem_n_iters=4, cem_n_elite=8, cem_nav_mode="guide",
+             start_episode=0):
     """
     Run multi-box push evaluation w/ the given env class.
 
@@ -1110,10 +1113,24 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         - cfg_scale: CFG guidance weight (compdiffuser only)
         - sam_cfg_path: path to SAM env config yaml (obs / action geometry + controller params).
                         defaults to envs_training/training_SAM_policy/config.yaml.
-        - plan_batch_size: best-of-N. denoise this many candidate plans per replan and
-                        execute the lowest-cost one. needs apply_guidance. 1 = off
+        - plan_batch_size: best-of-N. denoise this many UNGUIDED candidate plans per replan,
+                        score each with the guidance cost and execute the lowest-cost one.
+                        N>1 overrides apply_guidance. 1 = off
+        - n_object_samples: K, interleave only. risk-aware best-of-N -> draw K object
+                        chains per robot plan from p(tau_O | tau_R) and rank plans by the
+                        mean or CVaR of their K costs (eval_cfg.risk_reduce / cvar_beta)
+                        instead of one object sample. 1 = plain best-of-N. Nav replans
+                        force K=1 (object is clamped, so the K rows would be identical)
         - deterministic: pin cuDNN's conv algo choice. combined with the per-plan
                         generator this is what makes a seed reproduce
+        - start_episode: skip to this 0-indexed episode instead of starting at 0. ep is
+                        kept as-is (NOT folded into seed) so both env.reset(seed+ep) and
+                        the per-plan cmp_seed match the full run -> replays that episode
+                        exactly. ! cem is the exception: its cem_rng carries state across
+                        episodes, so a skipped-ahead cem run diverges
+        - n_action_steps: execute at most this many leading waypoints per replan, then
+                        replan. None = the full predicted horizon. Composes with
+                        truncate_to_crop -> executed = min(n_keep, n_action_steps)
         - truncate_to_crop: only execute the waypoints inside the obs-step local map crop,
                         then replan. the tail beyond it had no map evidence under it
         - cem_n_samples / cem_n_iters / cem_n_elite: CEM population, iterations and
@@ -1150,6 +1167,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         return _evaluate_sam(
             env_cls=env_cls, ckpt_path=ckpt_path, n_episodes=n_episodes,
             render_on=render_on, goal_tolerance=goal_tolerance, seed=seed,
+            start_episode=start_episode,
             assignment_strategy=assignment_strategy,
             base_cfg_path=base_cfg_path, sam_cfg_path=sam_cfg_path,
             eval_out_dir=eval_out_dir,
@@ -1172,17 +1190,24 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         eval_cfg = InterleaveEvalConfig(seed=seed)
         policy = InterleaveDiffusionPlanner.from_checkpoint(
             ckpt_path, eval_cfg, trained_DDP=trained_DDP)
-    elif model_type == "sequential":
-        from trajectory_planner.eval_config import SequentialEvalConfig
-        from trajectory_planner.sequential_diffusion import SequentialDiffusionPlanner
-        eval_cfg = SequentialEvalConfig(seed=seed)
-        policy = SequentialDiffusionPlanner.from_checkpoint(
+    elif model_type == "interleave_MC_guide":
+        # interleave + guidance on a Boltzmann average of K re-noised object evaluations,
+        # drawn at a level decoupled from the object sampling chain
+        from trajectory_planner.interleave_MC_guide import (
+            InterleaveMCGuide, InterleaveMCGuideEvalConfig,
+        )
+        # ! indep_phase_t left at None -> take whatever the ckpt saved. this planner queries
+        #   phase B at a level decoupled from the robot's, so it WANTS the independent-timestep
+        #   checkpoints. a tied-timestep ckpt still loads, it just warns and runs off-distribution
+        eval_cfg = InterleaveMCGuideEvalConfig(seed=seed)
+        policy = InterleaveMCGuide.from_checkpoint(
             ckpt_path, eval_cfg, trained_DDP=trained_DDP)
     elif model_type == "joint":
-        # joint planner has no guidance hooks -> base EvalConfig is enough
-        from trajectory_planner.eval_config import EvalConfig
+        # OLD: base EvalConfig -> joint has no guidance hooks, but best-of-N still needs
+        # the cost knobs to RANK candidates, so JointEvalConfig carries them
+        from trajectory_planner.eval_config import JointEvalConfig
         from trajectory_planner.joint_diffusion import JointDiffusionPlanner
-        eval_cfg = EvalConfig(seed=seed)
+        eval_cfg = JointEvalConfig(seed=seed)
         policy = JointDiffusionPlanner.from_checkpoint(
             ckpt_path, eval_cfg, trained_DDP=trained_DDP)
     elif model_type == "joint_guided":
@@ -1208,6 +1233,19 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     else:
         raise ValueError(f"Unknown model_type: {model_type}")
 
+    # per-step guidance/cost diagnostics. set after load so it works for every model_type
+    if debug and policy is not None:
+        policy.debug = True
+
+    # interleave_MC_guide knobs. runtime-only (not architecture) so they can be set
+    # post-load. None -> keep the config default
+    if policy is not None:
+        for _name, _val in (("n_cost_samples", n_cost_samples),
+                            ("boltzmann_lambda", boltzmann_lambda),
+                            ("obj_eval_t_frac", obj_eval_t_frac)):
+            if _val is not None and hasattr(policy.eval_cfg, _name):
+                setattr(policy.eval_cfg, _name, _val)
+
     if is_cem:
         # rollouts + cost eval are CPU-side (pymunk + scipy EDT), so no GPU hop
         device = torch.device("cpu")
@@ -1226,12 +1264,30 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
 
     is_dp = (model_type == "Diffusion Policy")
 
-    # only the guided planners return a per-sample cost to rank on
-    supports_best_of_n = (model_type == "interleave") and plan_batch_size > 1
+    # planners that can score a batch of finished plans via score_plans
+    # ! interleave_MC_guide ranks with the plain single-sample score_plans -> it takes
+    #   best-of-N but not the risk-aware K object chains (that K is the guidance ensemble)
+    supports_best_of_n = (model_type in ("interleave", "interleave_MC_guide", "joint")) and plan_batch_size > 1
     if plan_batch_size > 1 and not supports_best_of_n:
         print(f"[warn] plan_batch_size={plan_batch_size} ignored for model_type={model_type}")
-    elif supports_best_of_n and not apply_guidance:
-        print(f"[warn] plan_batch_size={plan_batch_size} ignored -> needs --apply_guidance")
+    # OLD: best-of-N ranked on the last guided step's cost, so it required --apply_guidance.
+    # it is now the unguided path -> the cost only ranks finished plans, it never steers them
+    elif supports_best_of_n and apply_guidance:
+        print(f"[warn] plan_batch_size={plan_batch_size} -> best-of-N runs UNGUIDED. "
+              f"guidance disabled for the {plan_batch_size} candidate plans")
+
+    # K > 1 needs p(tau_O | tau_R), which only the interleaved factorization exposes
+    if n_object_samples > 1:
+        if model_type != "interleave" or not supports_best_of_n:
+            print(f"[warn] n_object_samples={n_object_samples} ignored -> needs "
+                  f"--model_type interleave with --plan_batch_size > 1")
+            n_object_samples = 1
+        else:
+            print(f"[info] risk-aware best-of-N: N={plan_batch_size} plans x "
+                  f"K={n_object_samples} object samples, reduce="
+                  f"{getattr(eval_cfg, 'risk_reduce', 'mean')} "
+                  f"(cvar_beta={getattr(eval_cfg, 'cvar_beta', None)}). "
+                  f"push replans cost N+N*K Phase B fwd/step; nav forces K=1")
 
     env = env_cls(
         base_cfg_path=base_cfg_path,
@@ -1330,7 +1386,10 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                 "seed": seed,
                 "deterministic": deterministic,
                 "plan_batch_size": plan_batch_size,
+                "n_object_samples": n_object_samples,
                 "truncate_to_crop": truncate_to_crop,
+                "n_action_steps": n_action_steps,
+                "plan_select": plan_select,
                 "assignment_strategy": assignment_strategy,
                 "apply_guidance": apply_guidance,
                 "guidance_method": guidance_method,
@@ -1367,6 +1426,9 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     robot_xy_per_step = []
     skill_per_step = []
     snapshots = []
+    # placements already announced this episode -> keyed off env.placement_order so
+    # the print fires exactly once per box no matter which path marked it
+    placements_printed = []
 
     def _capture_step():
         """
@@ -1393,6 +1455,19 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
             snapshots.append(snap)
             recorder.log_box_placement(static_map_after=snap.static_map)
 
+    def _report_placements():
+        """
+        Print any placement recorded since the last call. Called per frame so a
+        box marked by step()'s auto-check is announced at the frame it happened,
+        not at the next segment end (where check_box_at_goal may already be False
+        again -> placement went unprinted and the count jumped by 2).
+        """
+        while len(placements_printed) < len(env.placement_order):
+            box_i, goal_i = env.placement_order[len(placements_printed)]
+            placements_printed.append((box_i, goal_i))
+            print(f"  box_{box_i} placed at goal_{goal_i}"
+                  f"  ({len(placements_printed)}/{env.n_goals})")
+
     # robot-centric RGB crop is only needed when DP was trained WITH the RGB ResNet.
     # Gating on policy.no_image_obs too lets a no_image_obs=True checkpoint run on
     # headless SLURM nodes (no renderer, no SDL display) without a crash here.
@@ -1400,7 +1475,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     def _capture_rgb():
         return env.get_local_rgb() if dp_needs_rgb else None
 
-    for ep in range(n_episodes):
+    for ep in range(start_episode, n_episodes):
         env.reset(seed=seed + ep)
 
         if needs_full_obs:
@@ -1422,6 +1497,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
         robot_xy_per_step.clear()
         skill_per_step.clear()
         snapshots.clear()
+        placements_printed.clear()
         if recorder is not None:
             recorder.start_episode(
                 episode=ep, seed=seed + ep, n_boxes_total=env.n_goals,
@@ -1623,12 +1699,14 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                 cmp_seed = seed + ep * 100000 + plan_step
                 gen_main = torch.Generator(device=device).manual_seed(cmp_seed)
 
-                # best-of-N needs a cost to rank on -> guidance only
-                n_plan = plan_batch_size if (supports_best_of_n and apply_guidance) else 1
+                # OLD: n_plan = plan_batch_size if (supports_best_of_n and apply_guidance) else 1
+                # best-of-N no longer piggybacks on guidance -> it IS the unguided path
+                n_plan = plan_batch_size if supports_best_of_n else 1
                 plan_cost_std = plan_cost_best = None
+                plan_spread_m = obj_spread_m = obj_spread_within_m = None
 
                 _t0_inf = time.perf_counter()
-                if model_type == "interleave":
+                if model_type in ("interleave", "interleave_MC_guide", "joint"):
                     # replicate the obs, denoise n_plan candidates, execute the cheapest.
                     # each candidate gets its own init noise from randn((n_plan, Tp, D))
                     tile = lambda x: x.expand(n_plan, *x.shape[1:])
@@ -1643,16 +1721,51 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                         movable_map=tile(obs['movable_map']),
                         box_mask=tile(obs['box_mask']),
                         skill_token=tile(obs['skill_token']),
-                        apply_guidance=apply_guidance,
-                        guidance_method=guidance_method,
+                        # best-of-N is unguided by construction -> guidance only ranks
+                        apply_guidance=(apply_guidance and n_plan == 1),
                         generator=gen_main,
                     )
+                    # joint has no guidance path -> its signature takes no guidance_method
+                    if model_type in ("interleave", "interleave_MC_guide"):
+                        sfp_kwargs['guidance_method'] = guidance_method
+                        # K object samples per robot plan -> best-of-N path only
+                        if n_plan > 1:
+                            sfp_kwargs['n_object_samples'] = n_object_samples
                     if n_plan > 1:
-                        robot_future, _, plan_cost = policy.sample_future_poses(
-                            **sfp_kwargs, return_cost=True)
+                        # OLD: object_future discarded -> needed for obj spread
+                        robot_future, object_future, plan_cost = policy.sample_future_poses(
+                            **sfp_kwargs, best_of_n=True)
                         best = int(torch.argmin(plan_cost).item())
                         plan_cost_std = float(plan_cost.std().item())
                         plan_cost_best = float(plan_cost[best].item())
+                        # spread across the N candidates BEFORE selection, in meters
+                        unnorm = policy.normalizer.unnormalize
+                        rf_m = unnorm({'robot_traj': robot_future})['robot_traj'][..., :2]
+                        of_m = unnorm({'target_traj': object_future})['target_traj']
+                        plan_spread_m = float(rf_m.std(dim=0).mean().item())
+                        # OLD: obj_spread_m = float(of_m.std(dim=0).mean().item())
+                        # object rows are (N*K) now -> split the two variances instead of
+                        # letting std(dim=0) blend them. K collapses to 1 on nav
+                        k_obj = of_m.shape[0] // rf_m.shape[0]
+                        if k_obj > 1:
+                            of_nk = of_m.view(rf_m.shape[0], k_obj, *of_m.shape[1:])
+                            obj_spread_within_m = float(of_nk.std(dim=1).mean().item())
+                            obj_spread_m = float(of_nk.mean(dim=1).std(dim=0).mean().item())
+                        else:
+                            obj_spread_within_m = None
+                            obj_spread_m = float(of_m.std(dim=0).mean().item())
+
+                        # alternative ranking: predicted final object position closest to its
+                        # goal. uses only the model's own object prediction -> no cost terms
+                        if plan_select == "obj_goal":
+                            of_w = CausalTrajDecoder.from_robot_frame(
+                                of_m, obs['robot_pose'][:, None, :2],
+                                obs['robot_pose'][:, None, 2])
+                            d_goal = (of_w[:, -1] - obs['goal_pose']).norm(dim=-1)  # (N*K,)
+                            if k_obj > 1:
+                                d_goal = d_goal.view(rf_m.shape[0], k_obj).mean(dim=1)
+                            best = int(torch.argmin(d_goal).item())
+                            plan_cost_best = float(plan_cost[best].item())
                         robot_future = robot_future[best:best + 1]
                     else:
                         robot_future, _ = policy.sample_future_poses(**sfp_kwargs)
@@ -1691,6 +1804,9 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                     recorder.log_inference_ms((time.perf_counter() - _t0_inf) * 1000.0)
                     if plan_cost_std is not None:
                         recorder.log_plan_cost(plan_cost_std, plan_cost_best)
+                    if plan_spread_m is not None:
+                        recorder.log_plan_spread(plan_spread_m, obj_spread_m,
+                                                 obj_spread_within_m)
 
                 # unnormalize traj -> all full-obs planners (DP, interleave, sequential)
                 # now output robot-frame trajectories; rotate back to world
@@ -1714,6 +1830,10 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                 if truncate_to_crop:
                     n_keep = _n_wp_inside_crop(rf_xy, obs_builder.local_map_width)
                     future_np = future_np[:n_keep]
+
+                # cap the executed prefix -> shorter open-loop stretches, more replanning
+                if n_action_steps is not None:
+                    future_np = future_np[:max(1, int(n_action_steps))]
 
                 # debug-only no-guidance reference (not executed)
                 if do_compare_sample:
@@ -1779,6 +1899,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
 
                         env.step((fwd, ang))
                         _capture_step()
+                        _report_placements()
 
                         if render_on:
                             env.render()
@@ -1793,16 +1914,20 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                             done = True
                             break
 
-                    # check placement
-                    if env.check_box_at_goal(current_box_idx, current_goal_idx):
-                        env.mark_box_placed(current_box_idx, current_goal_idx)
-                        _capture_placements()
-                        print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
-                              f"  ({len(env.placed_boxes)}/{env.n_goals})")
-                        if len(env.placed_boxes) == env.n_goals:
-                            success = True
-                            done = True
-                            break
+                    # OLD: re-checked check_box_at_goal + called mark_box_placed again here.
+                    # step()'s per-frame auto-check already marks it, so this either fired a
+                    # 2nd time (dup print) or not at all when the robot had closed back inside
+                    # disengage_radius (silent placement -> next count jumped by 2).
+                    # marking + printing now both happen per frame, this just checks for done.
+                    # if env.check_box_at_goal(current_box_idx, current_goal_idx):
+                    #     env.mark_box_placed(current_box_idx, current_goal_idx)
+                    #     _capture_placements()
+                    #     print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
+                    #           f"  ({len(env.placed_boxes)}/{env.n_goals})")
+                    if len(env.placed_boxes) == env.n_goals:
+                        success = True
+                        done = True
+                        break
 
                     if env.episode_discard:
                         print(f"  !!! Placed box disturbed, episode discarded")
@@ -1828,6 +1953,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
 
                         env.step((fwd, ang))
                         _capture_step()
+                        _report_placements()
                         t_elapsed += ctrl_dt
 
                         if render_on:
@@ -1868,16 +1994,20 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
                         obs_builder.append_to_buffer(robot_pose, target_pos, k_pos,
                                                      rgb_image=_capture_rgb())
 
-                    # check placement
-                    if env.check_box_at_goal(current_box_idx, current_goal_idx):
-                        env.mark_box_placed(current_box_idx, current_goal_idx)
-                        _capture_placements()
-                        print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
-                              f"  ({len(env.placed_boxes)}/{env.n_goals})")
-                        if len(env.placed_boxes) == env.n_goals:
-                            success = True
-                            done = True
-                            break
+                    # OLD: re-checked check_box_at_goal + called mark_box_placed again here.
+                    # step()'s per-frame auto-check already marks it, so this either fired a
+                    # 2nd time (dup print) or not at all when the robot had closed back inside
+                    # disengage_radius (silent placement -> next count jumped by 2).
+                    # marking + printing now both happen per frame, this just checks for done.
+                    # if env.check_box_at_goal(current_box_idx, current_goal_idx):
+                    #     env.mark_box_placed(current_box_idx, current_goal_idx)
+                    #     _capture_placements()
+                    #     print(f"  box_{current_box_idx} placed at goal_{current_goal_idx}"
+                    #           f"  ({len(env.placed_boxes)}/{env.n_goals})")
+                    if len(env.placed_boxes) == env.n_goals:
+                        success = True
+                        done = True
+                        break
 
                     if env.episode_discard:
                         print(f"  !!! Placed box disturbed, episode discarded")
@@ -1947,7 +2077,9 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
     print(f"\n{'='*50}")
     print(f"  Env: {env_cls.ENV_LABEL}  |  Model: {model_type}  |  Assignment: {assignment_strategy}")
     print(f"  Tolerance: {env.goal_tolerance:.4f}m")
-    print(f"  Success: {successes}/{n_episodes} ({100 * successes / max(n_episodes, 1):.1f}%)")
+    # OLD: denominator was n_episodes -> wrong once start_episode skips a prefix
+    n_run = n_episodes - start_episode
+    print(f"  Success: {successes}/{n_run} ({100 * successes / max(n_run, 1):.1f}%)")
     print(f"{'='*50}")
 
     if recorder is not None:
@@ -1958,7 +2090,7 @@ def evaluate(env_cls, model_type, ckpt_path, n_episodes, apply_guidance, render_
 
 def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, seed,
                   assignment_strategy, base_cfg_path, sam_cfg_path,
-                  eval_out_dir=None):
+                  eval_out_dir=None, start_episode=0):
     """
     SAM-policy evaluation loop. Each plan-step:
       1. compute next (box, goal) via env.compute_next_assignment()
@@ -2087,7 +2219,7 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
             snapshots.append(snap)
             recorder.log_box_placement(static_map_after=snap.static_map)
 
-    for ep in range(n_episodes):
+    for ep in range(start_episode, n_episodes):
         env.reset(seed=seed + ep)
         adapter.reset()
 
@@ -2287,7 +2419,9 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
     print(f"\n{'='*50}")
     print(f"  Env: {env_cls.ENV_LABEL}  |  Model: sam  |  Assignment: {assignment_strategy}")
     print(f"  Tolerance: {env.goal_tolerance:.4f}m")
-    print(f"  Success: {successes}/{n_episodes} ({100 * successes / max(n_episodes, 1):.1f}%)")
+    # OLD: denominator was n_episodes -> wrong once start_episode skips a prefix
+    n_run = n_episodes - start_episode
+    print(f"  Success: {successes}/{n_run} ({100 * successes / max(n_run, 1):.1f}%)")
     print(f"{'='*50}")
 
     if recorder is not None:
@@ -2299,7 +2433,7 @@ def _evaluate_sam(env_cls, ckpt_path, n_episodes, render_on, goal_tolerance, see
 def make_eval_parser(description="Multi-box push test"):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--model_type", type=str,
-                        choices=["interleave", "sequential", "joint", "joint_guided", "compdiffuser", "sam", "Diffusion Policy", "cem"],
+                        choices=["interleave", "interleave_MC_guide", "sequential", "joint", "joint_guided", "compdiffuser", "sam", "Diffusion Policy", "cem"],
                         required=True)
     # ! not required for --model_type cem -> it has no checkpoint. validated in run_from_args
     parser.add_argument("--ckpt_path", type=str, default=None)
@@ -2349,15 +2483,54 @@ def make_eval_parser(description="Multi-box push test"):
                              "only the push and nav is privileged. 'cem' = CEM drives "
                              "nav too via reach_cost, no hand-designed navigator at "
                              "all. Report both.")
+    # interleave_MC_guide knobs. None -> use InterleaveMCGuideEvalConfig defaults
+    parser.add_argument("--n_cost_samples", type=int, default=None,
+                        help="interleave_MC_guide: K re-noised object evaluations per guided "
+                             "step. one batched Phase B pass of B*K rows")
+    parser.add_argument("--boltzmann_lambda", type=float, default=None,
+                        help="interleave_MC_guide: temperature in exp(-C/lambda). small -> "
+                             "follow the cheapest object outcome, large -> mean cost. tune on "
+                             "the printed ESS, it must sit well below K")
+    parser.add_argument("--obj_eval_t_frac", type=float, default=None,
+                        help="interleave_MC_guide: pin the object EVALUATION level to "
+                             "frac*num_train_timesteps instead of tracking the chain's t. "
+                             "<=0 tracks the chain. ! needs a ckpt trained with indep_phase_t")
     parser.add_argument("--plan_batch_size", type=int, default=1,
-                        help="best-of-N: denoise N candidate plans per replan and execute "
-                             "the lowest-cost one. interleave + --apply_guidance only")
+                        help="best-of-N: denoise N UNGUIDED candidate plans per replan, score "
+                             "each with the guidance cost and execute the lowest-cost one. "
+                             "interleave only. N>1 overrides --apply_guidance -> the cost "
+                             "ranks plans, it never steers them")
+    parser.add_argument("--n_object_samples", type=int, default=1,
+                        help="risk-aware best-of-N (interleave only, needs --plan_batch_size>1): "
+                             "K object chains per robot plan from p(tau_O|tau_R). Plans are "
+                             "ranked by the mean or CVaR of their K costs instead of one "
+                             "object sample. 1 = plain best-of-N. Nav replans force K=1. "
+                             "Run --plan_batch_size 2 --n_object_samples 16 first: it reports "
+                             "obj_spread_within_m, which says whether the K-reduction can "
+                             "reorder plans at all before spending a full sweep on it")
+    parser.add_argument("--plan_select", type=str, choices=["cost", "obj_goal"], default="cost",
+                        help="best-of-N ranking rule. 'cost' = guidance cost (default); "
+                             "'obj_goal' = predicted final object position closest to its "
+                             "goal, using only the model's object prediction (no cost terms)")
+    parser.add_argument("--n_action_steps", type=int, default=None,
+                        help="execute at most this many leading waypoints per replan "
+                             "(default: the full predicted horizon). composes with the "
+                             "crop truncation -> executed = min(n_keep, n_action_steps)")
+    parser.add_argument("--debug", action="store_true", default=False,
+                        help="per-step guidance/cost diagnostics from the planner "
+                             "(eval_cfg.debug). very verbose -> use with --n_episodes 1")
     parser.add_argument("--no_truncate_to_crop", action="store_true", default=False,
                         help="execute the full predicted horizon instead of stopping at the "
                              "edge of the local map crop")
     parser.add_argument("--deterministic", action="store_true", default=False,
                         help="pin cuDNN conv algos so a seed reproduces. use for reported results")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--start_episode", type=int, default=0,
+                        help="skip to this 0-indexed episode (runs start_episode..n_episodes-1). "
+                             "keeps --seed fixed so env.reset(seed+ep) and the per-plan noise "
+                             "both match the full run -> replays that episode exactly. "
+                             "printed 'Episode k/N' is 1-indexed, so use k-1. "
+                             "! not exact for --model_type cem (its rng carries across episodes)")
     parser.add_argument("--eval_out_dir", type=str, default=None,
                         help="If set, record per-episode metrics to this dir")
     return parser
@@ -2367,7 +2540,8 @@ def run_from_args(env_cls):
     parser = make_eval_parser(f"{env_cls.ENV_LABEL} multi-box push test")
     args = parser.parse_args()
 
-    if args.apply_guidance and args.guidance_method is None and args.model_type == "interleave":
+    if (args.apply_guidance and args.guidance_method is None
+            and args.model_type in ("interleave", "interleave_MC_guide")):
         raise ValueError(
             "--apply_guidance is set but --guidance_method was not provided. "
             "Pass --guidance_method dps or --guidance_method mpgd."
@@ -2381,6 +2555,7 @@ def run_from_args(env_cls):
         model_type=args.model_type,
         ckpt_path=args.ckpt_path,
         n_episodes=args.n_episodes,
+        start_episode=args.start_episode,
         apply_guidance=args.apply_guidance,
         render_on=args.render,
         goal_tolerance=args.goal_tolerance,
@@ -2397,8 +2572,15 @@ def run_from_args(env_cls):
         sam_cfg_path=args.sam_cfg_path,
         eval_out_dir=args.eval_out_dir,
         plan_batch_size=args.plan_batch_size,
+        n_object_samples=args.n_object_samples,
+        debug=args.debug,
+        n_cost_samples=args.n_cost_samples,
+        boltzmann_lambda=args.boltzmann_lambda,
+        obj_eval_t_frac=args.obj_eval_t_frac,
         deterministic=args.deterministic,
         truncate_to_crop=not args.no_truncate_to_crop,
+        n_action_steps=args.n_action_steps,
+        plan_select=args.plan_select,
         cem_n_samples=args.cem_n_samples,
         cem_n_iters=args.cem_n_iters,
         cem_n_elite=args.cem_n_elite,

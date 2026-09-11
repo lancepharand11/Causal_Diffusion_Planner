@@ -6,11 +6,12 @@ from trajectory_planner.diffusion_core import (
     TrainConfig,
     DiffusionTrainConfig,  # back-compat alias
 )
-from trajectory_planner.eval_config import EvalConfig
+from trajectory_planner.eval_config import EvalConfig, JointEvalConfig
 
 __all__ = [
     "JointDiffusionPlanner",
     "EvalConfig",
+    "JointEvalConfig",
     "TrainConfig",
     "DiffusionTrainConfig",
 ]
@@ -26,7 +27,7 @@ class JointDiffusionPlanner(DiffusionPlannerBase):
     Uses the same Decoder Transformer arch as the 2-phase planners
     Only the forward path differs -> goes through forward_joint instead of forward_phase A/B
     """
-    EVAL_CONFIG_CLS = EvalConfig
+    EVAL_CONFIG_CLS = JointEvalConfig
 
     def __init__(self,
                  model_cfg: ModelConfig,
@@ -68,15 +69,21 @@ class JointDiffusionPlanner(DiffusionPlannerBase):
                             use_ema: bool = True,
                             generator=None,
                             apply_guidance: bool = False,
+                            best_of_n: bool = False,
                             ):
         """
         Joint DDIM: at each step run forward_joint once and step both trajs together
             -> single denoiser pass per DDIM step (vs 2 in sequential/interleave)
 
         args: same as sequential/interleave
+            best_of_n: rank the B samples by the guidance cost and also return the
+                       per-sample (B,) cost. Denoising is unguided either way -> the
+                       joint model has no guidance path, so this only scores the
+                       finished plan. Caller does the argmin.
 
         Returns: normalized robot_future (B, Tp, robot_pose_dim),
                  normalized object_future (B, Tp, box_pose_dim)
+                 plus cost (B,) when best_of_n
         """
         device = self.device
         model = self.ema_model if use_ema else self.model
@@ -127,6 +134,15 @@ class JointDiffusionPlanner(DiffusionPlannerBase):
         if nav_mask.any():
             last_obj = target_history_norm[:, -1:].expand(B, Tp, self.box_pose_dim).contiguous()
             obj_future = torch.where(nav_mask[:, None, None], last_obj, obj_future)
+
+        if best_of_n:
+            # rank on the finished (t=0) plan. sdf/gate/axis are derived inside from the obs
+            plan_cost = self.score_plans(
+                robot_future, obj_future,
+                target_pose=target_pose, goal_pose=goal_pose, robot_pose=robot_pose,
+                skill_token=skill_token, static_map=static_map,
+            )
+            return robot_future, obj_future, plan_cost
 
         return robot_future, obj_future
 

@@ -20,6 +20,10 @@ from trajectory_planner.planner_components.ema_model import EMAModel
 from trajectory_planner.planner_components.lr_scheduler import get_scheduler
 from trajectory_planner.planner_components.trajectory_decoder import CausalTrajDecoder, log_cross_attention
 from trajectory_planner.eval_config import EvalConfig
+from trajectory_planner.energy_functions import (
+    guidance_cost, bad_approach_indicator, already_placed_indicator,
+    retreat_gate, build_sdf_robot_frame,
+)
 from envs_training.training_offline_methods.utils.pytorch_util import dict_apply, optimizer_to
 from skills.vocab import DEFAULT_SKILL_VOCAB
 
@@ -54,7 +58,11 @@ class ModelConfig:
     box_pose_dim: int = 2
     goal_dim: int = 2
     # interleave only: fade the phase B robot conditioning toward null_robot by alpha_bar(t)
-    gate_robot_cond: bool = True
+    gate_robot_cond: bool = False
+    # interleave only: DF-style training. phase A and phase B draw independent timesteps and
+    # phase B is told phase A's level through adaLN, so it can learn how much to trust its
+    # robot conditioning. 
+    indep_phase_t: bool = True
     # noise scheduler (baked in at train time, must match at eval)
     num_train_timesteps: int = 1000
     beta_schedule: str = "squaredcos_cap_v2"
@@ -199,6 +207,7 @@ class DiffusionPlannerBase:
             dropout=model_cfg.dropout,
             no_scene_encoder=model_cfg.no_scene_encoder,
             gate_robot_cond=model_cfg.gate_robot_cond,
+            indep_phase_t=model_cfg.indep_phase_t,
         )
 
         model = model.to(self.device)
@@ -234,12 +243,21 @@ class DiffusionPlannerBase:
 
         known = {f.name for f in dataclasses.fields(ModelConfig)}
         filtered = {k: v for k, v in mc_dict.items() if k in known}
+        # ! a ckpt saved before indep_phase_t existed has no such key, and was by
+        # definition trained without it -> honour that instead of the current default,
+        # which would build a robot_t_embedder the weights don't have
+        if "indep_phase_t" not in mc_dict:
+            filtered["indep_phase_t"] = False
         model_cfg = ModelConfig(**filtered)
 
         # eval-time override: lets legacy checkpoints (no no_scene_encoder field saved)
         # specify the architecture explicitly without retraining
         if getattr(eval_cfg, "no_scene_encoder", None) is not None:
             model_cfg.no_scene_encoder = eval_cfg.no_scene_encoder
+
+        # same escape hatch for ckpts saved before indep_phase_t existed
+        if getattr(eval_cfg, "indep_phase_t", None) is not None:
+            model_cfg.indep_phase_t = eval_cfg.indep_phase_t
 
         policy = cls(model_cfg=model_cfg, eval_cfg=eval_cfg)
 
@@ -294,6 +312,8 @@ class DiffusionPlannerBase:
 
     def robot_gate(self, timesteps: torch.Tensor):
         """alpha_bar(t) -> fraction of true signal the phase B robot proxy carries"""
+        # ! independent of indep_phase_t -> the gate is alpha_bar(t_A) either way, since t_A is
+        #   the level the phase B robot conditioning actually carries
         if not (self.USES_ROBOT_GATE and self.model_cfg.gate_robot_cond):
             return None
         return self.noise_scheduler.alphas_cumprod.to(self.device)[timesteps]
@@ -326,6 +346,7 @@ class DiffusionPlannerBase:
                        scene_dict,
                        robot_window: torch.Tensor = None,  # required for phase "B"
                        robot_gate: torch.Tensor = None,
+                       robot_t: torch.Tensor = None,  # phase "B" under indep_phase_t
                        ):
         """Single Phase A or Phase B noise prediction wrapped in autocast."""
         with torch.autocast(device_type=self.device.type, dtype=self.amp_dtype):
@@ -333,6 +354,7 @@ class DiffusionPlannerBase:
                 traj_window, t_batch, skill_token, goal_pose,
                 target_pose, robot_pose, scene_dict, phase=phase,
                 robot_window=robot_window, robot_gate=robot_gate,
+                robot_t=robot_t,
             )
 
     # def _clip_grad_per_sample(self, grad: torch.Tensor) -> torch.Tensor:
@@ -386,6 +408,99 @@ class DiffusionPlannerBase:
     #     out = noisy_future.clone()
     #     out[:, :1] = anchor_noised
     #     return out, anchor_eps
+
+    @torch.no_grad()
+    def score_plans(self,
+                    robot_future_norm: torch.Tensor,
+                    object_future_norm: torch.Tensor,
+                    *,
+                    target_pose: torch.Tensor,
+                    goal_pose: torch.Tensor,
+                    robot_pose: torch.Tensor,
+                    skill_token: torch.Tensor,
+                    static_map: torch.Tensor,
+                    sdf_field: Optional[torch.Tensor] = None,
+                    m_retreat: Optional[torch.Tensor] = None,
+                    fixed_d_hat: Optional[torch.Tensor] = None,
+                    ) -> torch.Tensor:
+        """
+        Per-sample (B,) guidance cost of finished plans -> ranks a best-of-N batch
+        """
+        ec = self.eval_cfg
+        B, Tp = robot_future_norm.shape[0], robot_future_norm.shape[1]
+        is_push = (skill_token != 0)
+
+        # push axis from plan-start geometry, same lock as the guidance path
+        if fixed_d_hat is None:
+            geom_delta = goal_pose[..., :2] - target_pose[..., :2]
+            fixed_d_hat = geom_delta / geom_delta.norm(dim=-1, keepdim=True).clamp(min=1e-7)
+
+        if m_retreat is None:
+            b_bad = bad_approach_indicator(
+                robot_pose, target_pose, goal_pose,
+                c_align=ec.c_align, c_head=ec.c_head,
+                r_g=ec.r_g, r_contact=ec.r_contact,
+            )
+            b_placed = already_placed_indicator(target_pose, goal_pose, r_placed=ec.r_placed)
+            m_retreat = retreat_gate(b_bad, b_placed)
+
+        if sdf_field is None:
+            sdf_field = build_sdf_robot_frame(
+                static_occ=static_map[:, 0],
+                goal_world=goal_pose,
+                robot_pose=robot_pose,
+                occ_size=self.model_cfg.map_size,
+                local_map_width=ec.local_map_width,
+                goal_exclusion_radius=ec.goal_exclusion_radius,
+            )
+
+        # decode both futures -> unnormalized world frame
+        if is_push.any():
+            obj_unnorm = self.normalizer.unnormalize(
+                {'target_traj': object_future_norm})['target_traj']
+            obj_world = CausalTrajDecoder.from_robot_frame(
+                obj_unnorm, robot_pose[:, None, :2], robot_pose[:, None, 2])
+        else:
+            # navigateTo so box doesn't move
+            obj_world = target_pose[:, None, :].expand(B, Tp, self.box_pose_dim)
+
+        robot_unnorm = self.normalizer.unnormalize(
+            {'robot_traj': robot_future_norm})['robot_traj']
+        robot_world = CausalTrajDecoder.from_robot_frame_4d(
+            robot_unnorm, robot_pose[:, None, :2], robot_pose[:, None, 2])
+
+        cost, term_costs = guidance_cost(
+            target_traj_unnorm=obj_world,
+            robot_traj_world_xy=robot_world[..., :2],
+            goal_unnorm=goal_pose,
+            target_current_unnorm=target_pose,
+            robot_pose=robot_pose,
+            m_retreat=m_retreat,
+            is_push=is_push,
+            occ_size=self.model_cfg.map_size,
+            local_map_width=ec.local_map_width,
+            d_margin=ec.d_margin,
+            r_g=ec.r_g,
+            alpha=ec.alpha,
+            w_under=ec.w_under,
+            delta=ec.delta,
+            omega_c=ec.omega_c,
+            r_clear=ec.r_clear,
+            sdf_field=sdf_field,
+            d_hat_override=fixed_d_hat,
+            reduce=False,  # (B,) per sample so we can rank plans
+            debug=self.debug,
+        )
+
+        if self.debug:
+            best = int(torch.argmin(cost).item())
+            print(f"  [bestN-diag] N={B} best={best} "
+                  f"cost_min={cost.min().item():.5f} cost_max={cost.max().item():.5f} "
+                  f"cost_std={(cost.std().item() if B > 1 else 0.0):.5f}")
+            print("  [bestN-diag] best terms: " + " ".join(
+                f"{k}={v[best].item():.5f}" for k, v in term_costs.items()))
+
+        return cost
 
     def _denoise_object_full(self,
                              model,
@@ -462,6 +577,15 @@ class DiffusionPlannerBase:
 
         timesteps = torch.randint(0, self.noise_scheduler.config.num_train_timesteps, (B,), device=device).long()
 
+        # DF-style: phase B draws its own timestep, independent of phase A's. the (t_A, t_B)
+        # pair then spans the full grid -> phase B sees every conditioning quality at every
+        # one of its own noise levels, and adaLN tells it which pair it is in
+        indep_t = self.model_cfg.indep_phase_t
+        obj_timesteps = (
+            torch.randint(0, self.noise_scheduler.config.num_train_timesteps, (B,), device=device).long()
+            if indep_t else timesteps
+        )
+
         robot_hist = robot_traj[:, :To]  # (B, To, 4)
         robot_future_clean = robot_traj[:, To:]  # (B, Ta, 4)
         obj_hist = target_traj[:, :To]  # (B, To, 2)
@@ -493,19 +617,24 @@ class DiffusionPlannerBase:
         # robot_eps[:, :1] = anchor_eps
 
         obj_eps = torch.randn(obj_future_clean.shape, device=device, dtype=obj_future_clean.dtype, generator=self.g)
-        obj_noised = self.noise_scheduler.add_noise(obj_future_clean, obj_eps, timesteps)
+        obj_noised = self.noise_scheduler.add_noise(obj_future_clean, obj_eps, obj_timesteps)
 
         robot_window = torch.cat([robot_hist, robot_noised], dim=1)   # (B, T, 4)
         obj_window = torch.cat([obj_hist, obj_noised], dim=1)  # (B, T, 2)
 
         # Phase B robot conditioning differs by sampling strategy
-        robot_cond_window = self._phase_b_robot_window_for_loss(
-            robot_traj=robot_traj,
-            robot_hist=robot_hist,
-            robot_future_clean=robot_future_clean,
-            robot_eps=robot_eps,
-            timesteps=timesteps,
-        )
+        if indep_t:
+            # phase B conditions on the same robot latent phase A is denoising, at t_A.
+            # no one-step lookahead -> robot_t carries the level instead
+            robot_cond_window = robot_window
+        else:
+            robot_cond_window = self._phase_b_robot_window_for_loss(
+                robot_traj=robot_traj,
+                robot_hist=robot_hist,
+                robot_future_clean=robot_future_clean,
+                robot_eps=robot_eps,
+                timesteps=timesteps,
+            )
 
         # # ! conditioning sanity test: permute adaLN conditioning across batch.
         # # If the model uses conditioning, loss should go UP (target trajectories no longer match the conditioning).
@@ -531,6 +660,7 @@ class DiffusionPlannerBase:
                 box_mask=box_mask,
                 robot_window_for_phase_b=robot_cond_window,
                 robot_gate=self.robot_gate(timesteps),
+                obj_diffusion_t=obj_timesteps if indep_t else None,
             )
 
             robot_pred_future = robot_pred[:, To:]
@@ -538,7 +668,7 @@ class DiffusionPlannerBase:
 
             # eps under epsilon, velocity under v_prediction
             robot_target = self.model_target(robot_future_clean, robot_eps, timesteps)
-            obj_target = self.model_target(obj_future_clean, obj_eps, timesteps)
+            obj_target = self.model_target(obj_future_clean, obj_eps, obj_timesteps)
 
             # per-feature SE for robot (B, Ta, 4) -> kept un-reduced so can log per feature
             robot_se_per_feat = (robot_pred_future - robot_target) ** 2
@@ -937,13 +1067,18 @@ class DiffusionPlannerBase:
             robot_win = torch.cat([robot_hist_v, r_noised], dim=1)
             obj_win = torch.cat([obj_hist_v, o_noised], dim=1)
 
-            robot_cond_v = self._phase_b_robot_window_for_loss(
-                robot_traj=robot_traj_v,
-                robot_hist=robot_hist_v,
-                robot_future_clean=robot_future_v,
-                robot_eps=r_noise_v,
-                timesteps=t_bv,
-            )
+            # ! under indep_phase_t this probes the DIAGONAL (t_A == t_B == t_int) so the
+            #   numbers stay comparable to the shared-timestep runs
+            if self.model_cfg.indep_phase_t:
+                robot_cond_v = robot_win
+            else:
+                robot_cond_v = self._phase_b_robot_window_for_loss(
+                    robot_traj=robot_traj_v,
+                    robot_hist=robot_hist_v,
+                    robot_future_clean=robot_future_v,
+                    robot_eps=r_noise_v,
+                    timesteps=t_bv,
+                )
 
             for mdl, mse_dict in [(self.model, recon_mses_by_t),
                                    (self.ema_model, recon_ema_mses_by_t)]:
@@ -957,7 +1092,8 @@ class DiffusionPlannerBase:
                         static_map=static_map_v, movable_map=movable_map_v,
                         box_mask=box_mask_v,
                         robot_window_for_phase_b=robot_cond_v,
-                        robot_gate=self.robot_gate(t_bv))
+                        robot_gate=self.robot_gate(t_bv),
+                        obj_diffusion_t=t_bv if self.model_cfg.indep_phase_t else None)
 
                 # one-step x0 prediction (direct inversion)
                 abar = self.noise_scheduler.alphas_cumprod[t_int].to(device)
