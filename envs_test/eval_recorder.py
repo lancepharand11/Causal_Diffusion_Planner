@@ -44,6 +44,17 @@ class EpisodeRecord:
     plan_cost_std: list = field(default_factory=list)
     plan_cost_best: list = field(default_factory=list)
 
+    # best-of-N: per-replan trajectory spread across the N candidates BEFORE selection,
+    # in meters. std over the batch, averaged over horizon + xy
+    plan_spread_m: list = field(default_factory=list)
+    obj_spread_m: list = field(default_factory=list)
+    # risk-aware best-of-N (K > 1): object spread WITHIN one robot plan, i.e. std over the
+    # K object chains of a fixed tau_R, averaged over plans + horizon + xy. This is the
+    # aleatoric part the reduction acts on -> if it is ~0, mean/CVaR cannot reorder plans.
+    # obj_spread_m stays the BETWEEN-plan number (K averaged out first) so it stays
+    # comparable to K=1 runs. empty when K == 1
+    obj_spread_within_m: list = field(default_factory=list)
+
     # path / efficiency (online-computed)
     total_robot_dist: float = 0.0
     spl_per_box: list = field(default_factory=list)
@@ -155,6 +166,14 @@ class EvalRecorder:
         """Best-of-N only. Call once per replan that ranked > 1 candidate."""
         self._cur.plan_cost_std.append(float(cost_std))
         self._cur.plan_cost_best.append(float(cost_best))
+
+    def log_plan_spread(self, plan_spread_m: float, obj_spread_m: float,
+                        obj_spread_within_m: float = None):
+        """Best-of-N only. Spread across the N candidates before selection, m."""
+        self._cur.plan_spread_m.append(float(plan_spread_m))
+        self._cur.obj_spread_m.append(float(obj_spread_m))
+        if obj_spread_within_m is not None:
+            self._cur.obj_spread_within_m.append(float(obj_spread_within_m))
 
     def log_step(self,
                  box_centroids: Sequence[Tuple[float, float]],

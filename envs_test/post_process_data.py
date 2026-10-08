@@ -204,13 +204,27 @@ def summarize_run(jsonl_path):
     """
     jsonl_path = Path(jsonl_path)
     meta_path = jsonl_path.parent / (jsonl_path.stem + ".meta.json")
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
 
     df = pd.read_json(jsonl_path, lines=True)
-    n_episodes = len(df)
 
-    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
-    model_name = meta.get("model_name", jsonl_path.stem)
-    tolerance = float(meta.get("tolerance", float("nan")))
+    return summarize_frame(
+        df,
+        model_name=meta.get("model_name", jsonl_path.stem),
+        tolerance=float(meta.get("tolerance", float("nan"))),
+    )
+
+
+def summarize_frame(df, model_name, tolerance):
+    """
+    Same metric block as summarize_run, but on an already-loaded frame -> lets
+    callers pool seeds before any stat is computed.
+
+    args:
+        - df: episode DataFrame (one or more JSONLs concatenated)
+        - model_name, tolerance: labels for the returned block
+    """
+    n_episodes = len(df)
 
     # success % + Wilson 95% CI
     n_success = int(df["success"].sum()) if n_episodes else 0
@@ -372,11 +386,15 @@ ENV_SUBDIRS = ("cluster_delivery_env", "pallet_staging_env", "U_shape_env")
 # expected coverage per env category
 ORIGINAL_ENVS = ("cluster_delivery_env", "pallet_staging_env", "U_shape_env")
 TRAINING_DIST_ENVS = tuple(f"training_dist_{i}_env" for i in range(1, 8))
-ORIGINAL_TOLS = (0.01, 0.02, 0.04)
+# OLD: 1 cm tolerance dropped from the eval protocol
+# ORIGINAL_TOLS = (0.01, 0.02, 0.04)
+ORIGINAL_TOLS = (0.02, 0.04)
 TRAINING_DIST_TOLS = (0.02, 0.04)
 
 # top-level dirs to skip entirely when walking the eval_results root
-SKIP_TOPLEVEL = {"Extra"}
+# OLD: OLD/ holds superseded runs -> was being walked as a model_variant
+# SKIP_TOPLEVEL = {"Extra"}
+SKIP_TOPLEVEL = {"Extra", "OLD"}
 
 
 def _is_backup_name(name: str) -> bool:

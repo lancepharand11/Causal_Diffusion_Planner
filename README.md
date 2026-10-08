@@ -1,6 +1,6 @@
 # Causal Diffusion Planner
 
-Code for **"Overshoot-Aware Diffusion Guidance for Nonprehensile Pushing with Mobile Robots"**, currently under review for **CoRL 2026** ([OpenReview](https://openreview.net/forum?id=xYsXfsZfCV)).
+Code for **"Non-Prehensile Multi-Object Placement with Mobile Robots via Diffusion-Based Trajectory Planning"**, currently under review for **ICRA 2027**.
 
 This repo trains and evaluates a diffusion-based trajectory planner for nonprehensile multi-box pushing with a mobile robot. It's composed of:
 
@@ -8,19 +8,14 @@ This repo trains and evaluates a diffusion-based trajectory planner for nonprehe
 - A **diffusion trajectory planner** ([trajectory_planner/](trajectory_planner/)) with overshoot-aware guidance for each push subtask.
 - A suite of **mobile-robot pushing environments** ([envs_test/](envs_test/), [envs_training/](envs_training/)) for data collection and evaluation.
 - **Baselines** ([baselines/](baselines/)): CompDiffuser, Diffusion Policy, and SAM (Spatial Action Maps).
-
+    - NOTE: CompDiff and SAM were dropped from the main results table due to lack of success on this task
 
 
 ## Robot Demo Videos
 
-[link to dropbox folder, includes both Causal Factorization w/ DPS and Diffusion Policy Demo (8x speed up)](https://www.dropbox.com/scl/fo/ezxq7uwbaeij44ult0618/ABsQK-5lXzg5YQOI3n3EWQ0?rlkey=v3khnixvq7nsu8y4427lvsx8w&st=j2sak4wm&dl=0)
-- Our Causal Factorization w/ DPS guidance leads to quicker and more confident box placements by the robot. In the non-guidance Diffusion Policy, the robot takes longer to recognize that a box has been placed and when to retreat. Our guidance also leads to better pushing approaches by the robot.
-- The failure mode for Diffusion Policy was hitting an already placed box, whereas our guidance functions reduce the chances of that failure mode.
+[link to dropbox folder, includes both Causal w/ MC DPS and Diffusion Policy Demo (10x speed up on the edited videos)](https://www.dropbox.com/scl/fo/u7ozxmopjmk785rc9pb2i/AFc8tYMznBDi4fgUNvluT40?rlkey=6kzhqw54pwrkoyahsm3qom5eq&st=n4ahfn3j&dl=0)
+- Our Causal Factorization w/ MC DPS guidance leads to quicker and more confident box placements by the robot. With Diffusion Policy, the robot takes longer to recognize that a box has been placed and when to retreat. Our guidance also leads to better pushing approaches by the robot.
 - NOTE: There is no finetuning done to either of the deployed planners.
-
-## Sim Demo Videos
-
-[link to dropbox folder, includes Causal Factorization w/ DPS in all sim environments (8x speed up)](https://www.dropbox.com/scl/fo/l19tscfzows6hrgofi3hh/AHep17uCgmdMKWbV-bGmk9I?rlkey=8qaxnzankykdmb9y7j5t3l1j1&st=4f4fhl21&dl=0)
 
 
 ## Installation
@@ -118,10 +113,10 @@ python envs_test/training_dist_1_env.py \
 
 ## Model weights 
 
-[link to dropbox folder](https://www.dropbox.com/scl/fo/8sluersvekvthax3lo63z/AMYHqIME0ByRZfFo4Y441dg?rlkey=lk6sw71410hycz1jn5hcjeqay&st=yrz35fgs&dl=0)
+[link to dropbox folder](https://www.dropbox.com/scl/fo/hwp6ucaujujjeqz0fept7/AEbWt3Nx-mUoEX3IWpRW-wQ?rlkey=ex5jbul8ikofde5kuwfofq2e1&st=ip6zxhai&dl=0)
 this only includes the models with success in these tasks
 
 ## Raw experiment logs
 
-[link to dropbox folder](https://www.dropbox.com/scl/fo/v4gxfhbsgkkd826j3x01a/AM7VeLeEUELB0VKcAlbn2xI?rlkey=rqguxmhyrgnn4b1q758lotztq&st=wfjfauvg&dl=0)
-this includes all models tested 
+[link to dropbox folder](https://www.dropbox.com/scl/fo/uaywbzqiwkr5k0fm5hbt2/ACL0HdrJ4SC9jhAuHUoeiUQ?rlkey=ihm0cjq13svrqfmoax4qrf8l4&st=ilk73hlv&dl=0)
+this only includes the models with success in these tasks

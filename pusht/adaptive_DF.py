@@ -88,7 +88,11 @@ class PushTEvalConfig:
     agent_radius: float = 15.0
     # ! how resolved an object token has to be to be worth returning. alpha_bar(k_o) is the
     # fraction of real signal in it -> 0.9 is about 6 px of leftover surface gap
-    obj_resolve_min_alpha: float = 0.9
+    obj_resolve_min_alpha: float = 0.95
+    # ! contact gate on the object schedule. Inference only, so both run off one checkpoint
+    #   True  -> floor holds k_o at K-1 where no contact is predicted (the object is frozen)
+    #   False -> no gate, k_o just tracks k_r
+    contact_gate: bool = True
     # spec: "use the goal tolerance here". PushT's is coverage 0.95 = 1.88 px translation
     r_placed: float = 3.5  # prev: 1.88
     # retreat (C_retreat)
@@ -172,7 +176,7 @@ class PushTAdaptiveDiffForce:
         self.r_contact = self.eval_cfg.r_contact
         self.agent_radius = self.eval_cfg.agent_radius
         self.obj_resolve_min_alpha = self.eval_cfg.obj_resolve_min_alpha
-        
+        self.contact_gate = self.eval_cfg.contact_gate
 
         self.noise_scheduler = DDIMScheduler(
             num_train_timesteps=model_cfg.num_train_timesteps,
@@ -208,6 +212,7 @@ class PushTAdaptiveDiffForce:
 
         self.g = torch.Generator(device=str(self.device))
         self.g.manual_seed(self.seed + (self.rank or 0))
+
 
     # ********* checkpointing *********
     @classmethod
@@ -414,17 +419,20 @@ class PushTAdaptiveDiffForce:
         Closest point on the T's boundary to each query point
         
         args:
-            - kp_world: (B, Kp) T block keypoints
+            - kp_world: (B, M, Kp) T block keypoints, ONE POSE PER QUERY POINT
+                        ! the block is PUSHED during the horizon, so measuring every step
+                        against the obs_step pose reads as the robot retreating exactly
+                        while it is pushing -> the gate must move with the block
             - pts: (B, M, 2) query points
-            
+
         NOTE: M would be Tp in the case where the points are a future traj
-        
+
         returns: q (B, M, 2) closest boundary points, d (B, M) distances
         """
         B, M, _ = pts.shape
 
-        kp = kp_world.reshape(B, -1, 2)  # (B, N, 2)
-        a_ = kp[:, T_OUTLINE].unsqueeze(1)  # (B, 1, N, 2)
+        kp = kp_world.reshape(B, M, -1, 2)  # (B, M, N, 2)
+        a_ = kp[:, :, T_OUTLINE]  # (B, M, N, 2)
         b_ = a_.roll(shifts=-1, dims=2)
         ab = b_ - a_  # edges as vectors
         p = pts.unsqueeze(2)  # (B, M, 1, 2)
@@ -443,7 +451,9 @@ class PushTAdaptiveDiffForce:
     def obj_lvl_floor(self, robot_x0, obj_pose, K):
         """
         robot_x0: (B, Tp, 2) denoised robot traj, UNNORMALIZED
-        obj_pose: (B, Kp) current T block keypoints, UNNORMALIZED
+        obj_pose: (B, Tp, Kp) denoised T block traj, UNNORMALIZED. PER horizon step, so the
+                  gate follows the block as it is pushed rather than measuring to a pose
+                  that goes stale the moment contact starts
         K: scalar, highest diffusion timestep
 
         ! both just have to be in the SAME frame. This is a distance and the agent frame is
@@ -455,7 +465,7 @@ class PushTAdaptiveDiffForce:
         NOTE: K = frozen/skipped and 0 = free to fully denoise
         """
         _, d_rb = self._closest_on_outline(obj_pose, robot_x0)
-        gap = torch.clamp(d_rb - self.agent_radius, min=0.0)  # agent surf to block outline dist
+        gap = torch.clamp(d_rb - self.agent_radius, min=0.0)  # agent surf to block outline
         soft_gate = self._phi(gap, self.r_contact)  # (B, Tp)
 
         return ((K - 1) * (1 - soft_gate)).long()
@@ -523,7 +533,10 @@ class PushTAdaptiveDiffForce:
                         applied -> plans stay on the model's own manifold. Isolates
                         best-of-N from DPS, which otherwise stack
 
-        returns: normalized -> robot_future (B, Tp, robot_pose_dim), block_future (B, Tp, t_pose_dim)
+        returns: robot_future (B, Tp, robot_pose_dim),
+                 obj_future (B, Tp, t_pose_dim) or None if EVERY draw abstained,
+                 valid (B,) bool -> which draws resolved and may be ranked,
+                 None -> 4-tuple so the rollout unpacks the same shape as the others
         """
         device = self.device 
         
@@ -539,22 +552,47 @@ class PushTAdaptiveDiffForce:
         K = scheduler.config.num_train_timesteps
         step_size = K // self.num_inference_steps
         
+        lag = K // (2 * Tp)  # lag applied per token over the future horizon (i.e later steps are noiser)
+        # lag applied over the object traj, should be noised higher than its corresp robot token at step i 
+        stream_lag = K // 4 
+        max_lag = (Tp - 1) * lag + stream_lag
+        n_rows = (K - 1 + max_lag) // step_size + 1
+        
+        offset_r = torch.arange(Tp, device=device) * lag
+        offset_o = offset_r + stream_lag 
+        
         # ! REM: 0, K - 1 for the alphas
         k_o = torch.full((B, Tp), K - 1, device=device, dtype=torch.long)
+        k_r = torch.full((B, Tp), K - 1, device=device, dtype=torch.long)
+        
+        def levels(t):
+            return ((t + offset_r).clamp(0, K - 1).expand(B, Tp), 
+                    (t + offset_o).clamp(0, K - 1).expand(B, Tp))
 
         block_kp_px = self.normalizer.unnormalize({'block_kp': block_kp_norm})['block_kp']
 
-        n_rows = len(scheduler.timesteps)
-        for row, t in enumerate(scheduler.timesteps):
-            # ! INCLUDING this step -> hits 1 on the last one, where stride = k_o so a
-            # released token lands on 0 at the same step the robot does
-            rows_left = n_rows - row
+        # n_rows = len(scheduler.timesteps)
+        # for row, t in enumerate(scheduler.timesteps):
+        for row in range(n_rows):
+            # # ! INCLUDING this step -> hits 1 on the last one, where stride = k_o so a
+            # # released token lands on 0 at the same step the robot does
+            # rows_left = n_rows - row
 
-            t = int(t)
-            t_next = max(t - step_size, 0)
+            # t = int(t)
+            # t_next = max(t - step_size, 0)
 
-            k_r = torch.full((B, Tp), t, device=device, dtype=torch.long)
-            k_r_next = torch.full((B, Tp), t_next, device=device, dtype=torch.long)
+            # # k_r = torch.full((B, Tp), t, device=device, dtype=torch.long)
+            # # k_r_next = torch.full((B, Tp), t_next, device=device, dtype=torch.long)
+            # for i in Tp:
+            #     k_r[:, i] = (t + i * lag)
+            #     k_r[:, i].clamp_(max=K-1)
+            #     k_o[:, i] = k_r[:, i] + stream_lag
+            #     k_o[:, i].clamp_(max=K-1)
+
+            # k_r_next = 
+            t = (K - 1) - row * step_size  # will go - but it gets clamped
+            k_r, k_o = levels(t)
+            k_r_next, k_o_next = levels(t - step_size)
             
             # ! ONE pass, both streams at their own levels, both heads read out. The robot
             # token IS the stream being denoised, not a Tweedie mean used as conditioning
@@ -583,10 +621,41 @@ class PushTAdaptiveDiffForce:
                 robot_future, robot_x0 = self.ddim_step(robot_future, v_pred=None,
                                             eps_pred=robot_out, k=k_r, k_next=k_r_next, return_x0=True)
 
-            # both are agent frame
-            robot_x0_px = self.normalizer.unnormalize({'robot_traj': robot_x0})['robot_traj']
-            floor = self.obj_lvl_floor(robot_x0_px, block_kp_px, K)
-            k_o_next = self.next_obj_lvl(k_o, k_r_next, floor, rows_left)
+            if self.contact_gate:
+                alpha_o = self._broad_sch(k_o)
+                if self.prediction_type == "v_prediction":
+                    obj_x0 = self.tweedie_x0(obj_future, None, alpha_o, v_pred=obj_out)
+                else:
+                    obj_x0 = self.tweedie_x0(obj_future, obj_out, alpha_o)
+                    
+                # both are agent frame
+                unnorm = self.normalizer.unnormalize
+                robot_x0_px = unnorm({'robot_traj': robot_x0})['robot_traj']
+                obj_x0_px = unnorm({'target_traj': obj_x0})['target_traj']
+                
+                # floor_static = self.obj_lvl_floor(robot_x0_px, block_kp_px[:, None, :].expand_as(obj_x0_px), K)
+                # floor_moving = self.obj_lvl_floor(robot_x0_px, obj_x0_px, K)
+                
+                # w = self._broad_sch(k_r).sqrt().squeeze(-1)  # (B, Tp)
+                # floor = ((1 - w) * floor_static + w * floor_moving).long()
+                # # since tweedie est of obj at the beginning is inaccurate
+                # # so blend with the static block pose
+                # obj_x0_px = alpha_o.sqrt() * obj_x0_px + (1 - alpha_o.sqrt()) * block_kp_px[:, None, :]
+                
+                # floor = self.obj_lvl_floor(robot_x0_px, obj_x0_px, K)
+                static_expanded = block_kp_px[:, None, :].expand_as(obj_x0_px)
+                _, d_static = self._closest_on_outline(static_expanded, robot_x0_px)
+                _, d_moving = self._closest_on_outline(obj_x0_px, robot_x0_px)
+                
+                d_rb = torch.minimum(d_static, d_moving)
+                gap = torch.clamp(d_rb - self.agent_radius, min=0.0)  # agent surf to block outline
+                
+                floor = ((K - 1) * (1 - self._phi(gap, self.r_contact))).long()
+            else:
+                # ! no gate -> k_o falls to k_r_next and just tracks the robot
+                floor = torch.zeros_like(k_o)
+
+            # k_o_next = self.next_obj_lvl(k_o, k_r_next, floor, rows_left)
 
             if self.prediction_type == "v_prediction":
                 obj_future = self.ddim_step(obj_future, v_pred=obj_out,
@@ -595,7 +664,7 @@ class PushTAdaptiveDiffForce:
                 obj_future = self.ddim_step(obj_future, v_pred=None,
                                             eps_pred=obj_out, k=k_o, k_next=k_o_next)
 
-            k_o = k_o_next
+            # k_o = k_o_next
 
         if self.debug:
             print(f"[df-debug] object tokens at k_o=0: {int((k_o == 0).sum())}/{B * Tp}  "
@@ -603,11 +672,16 @@ class PushTAdaptiveDiffForce:
 
         # ! judge on how much real signal is in the sample: alpha_bar(k_o) is that fraction
         resolved = self._broad_sch(k_o).squeeze(-1)  # (B, Tp) alpha_bar
-        if (resolved < self.obj_resolve_min_alpha).any():
-            # obj traj is garbage, dont return it
-            return robot_future, None
 
-        return robot_future, obj_future
+        # ! per draw, and ALL tokens must resolve: the block is one rigid body, so 13 clean
+        # tokens plus 1 noisy one is a broken traj, not a partially usable one
+        valid = (resolved >= self.obj_resolve_min_alpha).all(dim=1)  # (B,)
+
+        if not bool(valid.any()):
+            # every draw is too noisy, dont return an object traj at all
+            return robot_future, None, valid, None
+
+        return robot_future, obj_future, valid, None
 
 
     # ********* training *********

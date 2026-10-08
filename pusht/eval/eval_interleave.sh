@@ -59,22 +59,27 @@ BATCH_SIZES=(1 8 16 32)
 SEEDS=(42 1000 2000)
 N_EPISODES=25
 
+# current default is 100 DDIM
+DDIM_STEPS=50
+
 [ -z "$CKPT" ] && { echo "Set CKPT in the script (TODO/IMP)"; exit 1; }
 ls -l "$CKPT" || { echo "Missing ckpt: $CKPT"; exit 1; }
 ls -l "$NPZ_PATH" || { echo "Missing pusht data at $NPZ_PATH"; exit 1; }
 
-EVAL_ROOT="$SCRATCH/eval/pusht/${PLANNER}/${SLURM_JOB_ID}"
+
+EVAL_ROOT="$SCRATCH/eval/pusht/${PLANNER}/ddim${DDIM_STEPS}/${SLURM_JOB_ID}"
 
 for b in "${BATCH_SIZES[@]}"; do
     out_dir="$EVAL_ROOT/b${b}"
     mkdir -p "$out_dir"
     for seed in "${SEEDS[@]}"; do
-        echo "=== planner=$PLANNER batch_size=$b seed=$seed ==="
+        echo "=== planner=$PLANNER batch_size=$b seed=$seed ddim_steps=$DDIM_STEPS ==="
         python3 -u -m pusht.eval_env \
             --planner_type "$PLANNER" \
             --ckpt_path "$CKPT" \
             --npz_path "$NPZ_PATH" \
             --trained_DDP true \
+            --num_inference_steps "$DDIM_STEPS" \
             --batch_size "$b" \
             --num_episodes "$N_EPISODES" \
             --seed "$seed" \

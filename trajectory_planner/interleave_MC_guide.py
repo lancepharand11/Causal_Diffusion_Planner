@@ -23,18 +23,18 @@ TERM_NAMES = ('place', 'pred', 'coll_b', 'coll_r', 'retreat')
 @dataclass
 class InterleaveMCGuideEvalConfig(InterleaveEvalConfig):
     # K: re-noised object evaluations per guided step
-    n_cost_samples: int = 8
+    n_cost_samples: int = 16
 
     # Boltzmann temperature on C
     #  'fixed' -> lambda is used as-is, so grad F is literally the log-partition gradient
     #  'adaptive' -> lambda_eff = lambda * (C_max - C_min) per sample (seems to be better)
     boltzmann_lambda_mode: str = 'adaptive'
-    boltzmann_lambda: float = 0.4
+    boltzmann_lambda: float = 1.0
     # use the tuned per-term c_* as relative weights inside the C
     boltzmann_use_term_weights: bool = True
 
     # object renoise fixed lvl. To renoise the object to current diffusion t, set this to 0
-    obj_eval_t_frac: Optional[float] = 0.4
+    obj_eval_t_frac: Optional[float] = 0
 
 
 class InterleaveMCGuide(InterleaveDiffusionPlanner):
